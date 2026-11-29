@@ -101,6 +101,7 @@ class SharedWire:
         params = ast.literal_eval(ast.parse(message["content"]["code"]).body[-1].value.args[0])
         self.index = params.get("index")
         if self.index is not None:
+            self.model.duration = self.durations[self.index]
             self.model.rows = ([] if self.index in self.server.silent else [
                 SimpleNamespace(start=0.2, end=1.2, text=f"한국어 조각 {self.index}")])
             self.model.decode_fail = self.index == self.server.fail_decode
@@ -213,6 +214,7 @@ def setup(tmp_path, monkeypatch, ml):
     cache = ColabRecoveryCache(tmp_path / "recovery")
     splitters, pipelines = [], []
     def pipeline(durations=(300.0, 12.0)):
+        server.ws.durations = durations
         splitter = Splitter(tmp_path / f"split-{len(splitters)}", durations)
         splitters.append(splitter)
         instance = ColabFullFilePipeline(owner, cache, splitter=splitter,
@@ -233,6 +235,31 @@ def run(setup, pipeline=None, token=None, progress=None):
 
 def workers(setup):
     return [m for m in setup.server.ws.sent if "_sorigul_receipt = _sorigul_worker(" in m["content"]["code"]]
+
+
+@pytest.mark.parametrize("decoded", [2.0, 12.151, 11.849, 300.0])
+def test_final_chunk_rejects_wrong_decoded_length(setup, decoded):
+    pipeline = setup.pipeline()
+    setup.server.ws.durations = (300.0, decoded)
+    with pytest.raises(PipelineError) as exc:
+        run(setup, pipeline)
+    assert exc.value.code == "CHUNK_RESULT_INVALID"
+    assert pipeline.last_report.completed_indices == (0,)
+
+
+def test_final_chunk_keeps_words_in_mp3_padding(setup):
+    from src.domain.transcription import TranscriptionResult
+    from src.engines.colab import DirectColabEngine
+
+    chunk = AudioChunk(1, Path("tail.mp3"), 300.0, 12.0)
+    result = TranscriptionResult.from_engine_payload({
+        "language": "ko", "text": "끝", "duration_seconds": 12.04,
+        "segments": [{"start": 12.01, "end": 12.10, "text": "끝"}],
+    })
+    checked = ColabFullFilePipeline._validate_result(result, chunk)
+    merged = DirectColabEngine._merge([chunk], {1: checked})
+    assert merged.text == merged.segments[0].text == "끝"
+    assert (merged.segments[0].start, merged.segments[0].end) == (312.01, 312.04)
 
 
 @pytest.mark.parametrize("durations", [(12.0,), (300.0, 12.0), (300.0, 300.0, 12.0)])
@@ -316,6 +343,13 @@ def test_invalid_failed_cache_not_reused(setup, change):
     setup.server.upload_failure = None
     setup.server.ws.namespace = {}
     second = setup.pipeline()
+    if change == "duplicate-key":
+        before = manifest.read_bytes()
+        with pytest.raises(PipelineError) as error:
+            run(setup, second)
+        assert error.value.code == "CACHE_MANIFEST_INVALID" and manifest.read_bytes() == before
+        assert len(setup.ml.decodes) == 1
+        return
     run(setup, second)
     assert not second.last_report.cache_used
     assert len(setup.ml.decodes) == 3
@@ -844,3 +878,20 @@ def test_unconfirmed_kernel_delete_keeps_the_verified_chunk_cached(setup):
         run(setup, pipeline)
     assert exc.value.code == "CLEANUP_REQUIRED"
     assert pipeline.last_report.completed_indices == (0,)
+
+def test_one_corrupt_cache_entry_preserves_its_neighbors(setup):
+    durations = (300.0, 300.0, 300.0, 12.0)
+    setup.server.upload_failure = 3
+    with pytest.raises(PipelineError):
+        run(setup, setup.pipeline(durations))
+    manifest = setup.cache._file_dir(setup.source) / "manifest.json"
+    data = json.loads(manifest.read_bytes())
+    assert sorted(data["completed"]) == ["0", "1", "2"]
+    data["completed"]["1"]["segments"][0]["end"] = 315
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    setup.server.upload_failure = None
+    setup.server.ws.namespace = {}
+    second = setup.pipeline(durations)
+    result = run(setup, second)
+    assert second.last_report.cache_used and len(setup.ml.decodes) == 5
+    assert len(result.segments) == 4
