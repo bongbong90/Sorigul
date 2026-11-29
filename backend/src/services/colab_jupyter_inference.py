@@ -22,9 +22,9 @@ from urllib.parse import urlencode
 
 from src.domain.transcription import TranscriptionResult
 from src.services.colab_inference_worker import (
-    MAX_END_CORRECTIONS, MAX_RESULT_BYTES, MAX_ROWS, MODEL_REVISION, WHISPER_WINDOW_SECONDS, ResultViolation, check_duration,
-    check_size, checked_end, build_preparation_code, build_worker_code,
+    MAX_RESULT_BYTES, MAX_ROWS, MODEL_REVISION, build_preparation_code, build_worker_code,
 )
+from src.services.colab_result_normalizer import ResultViolation, check_duration, check_raw_payload
 from src.services.colab_jupyter_client import (
     MAX_MESSAGE_BYTES, CleanupResult, JupyterCode, ColabJupyterClient, JupyterClientError, _connect_ws, _http_request,
 )
@@ -96,9 +96,10 @@ class InferenceReport:
     silence: bool = False
     # Sanitized remote failure facts (stage / exception class / message / runtime libs).
     diagnostic: dict | None = None
-    # Worker end-timestamp normalizations (#290), cross-checked against the payload:
-    # ({segment, start, end, corrected_end, overshoot}, ...). Numbers only.
-    timestamp_corrections: tuple = ()
+    # The worker's raw rows, verified for identity, input, schema and size only
+    # (#290): {"duration_seconds", "silence", "payload": {text, language, segments}}.
+    # The pipeline stores it before colab_result_normalizer applies any policy.
+    raw: dict | None = field(default=None, repr=False)
 
     @property
     def local_fallback_possible(self):
@@ -157,26 +158,6 @@ def _result_facts(value):
                 return None
             facts[key] = number
     return facts
-
-
-def _check_corrections(corrections, segments, duration):
-    """Each reported worker normalization must match the payload row it changed."""
-    if not isinstance(corrections, list) or len(corrections) > MAX_END_CORRECTIONS:
-        raise ResultViolation("correction_invalid")
-    last = -1
-    for item in corrections:
-        if not isinstance(item, dict) or set(item) != {"segment", "start", "end", "corrected_end"}:
-            raise ResultViolation("correction_invalid")
-        number = item["segment"]
-        if type(number) is not int or not last < number < len(segments) or any(
-                type(item[k]) not in (int, float) or not math.isfinite(item[k])
-                for k in ("start", "end", "corrected_end")):
-            raise ResultViolation("correction_invalid")
-        row = segments[number]
-        if (item["corrected_end"] != duration or row["end"] != duration or row["start"] != item["start"]
-                or not item["start"] < duration < item["end"] <= duration + WHISPER_WINDOW_SECONDS):
-            raise ResultViolation("correction_invalid", segment=number)
-        last = number
 
 
 def sanitize_diagnostic(value, secrets=()):
@@ -299,7 +280,7 @@ class ColabJupyterInference:
             self._reply = self._idle = False
             state, error, reply, idle = "NOT_RUN", None, False, False
             result, device, compute, gpu_error, silence = None, None, None, None, False
-            corrections = ()
+            raw = None
             try:
                 self._check_cancel()
                 try:
@@ -350,18 +331,12 @@ class ColabJupyterInference:
                 self._check_cancel()
                 if envelope["error_code"] is not None:
                     raise InferenceError(InferenceCode(envelope["error_code"]))
-                result = TranscriptionResult.from_engine_payload(envelope["payload"])
-                result.metadata["duration_seconds"] = envelope["duration_seconds"]
-                corrections = tuple({**c, "overshoot": round(c["end"] - c["corrected_end"], 3)}
-                                    for c in envelope["timestamp_corrections"])
+                # No normalization here: the raw rows go to the pipeline unchanged.
+                raw = {"duration_seconds": envelope["duration_seconds"], "silence": envelope["silence"],
+                       "payload": envelope["payload"]}
                 device, compute = envelope["device"], envelope["compute_type"]
                 gpu_error = InferenceCode(envelope["gpu_error"]) if envelope["gpu_error"] else None
                 silence, state = envelope["silence"], "OK"
-                if silence:
-                    result._set_verified_silence(dict(
-                        version=1, scope="chunk", engine="official_colab", model_revision=MODEL_REVISION,
-                        status="verified", duration_seconds=envelope["duration_seconds"],
-                        index=index, input_sha256=record.sha256))
             except Exception as exc:
                 # No raw exception, traceback, stream or transcript is retained.
                 unknown_kernel = self._client is not None and self._client._unknown_kernel
@@ -386,7 +361,7 @@ class ColabJupyterInference:
             return InferenceReport(state, error, self.execution_id, self._sent, reply, idle,
                                    cleanup, result, device, compute, gpu_error, silence,
                                    self.last_diagnostic if state != "OK" else None,
-                                   corrections if state == "OK" else ())
+                                   raw if state == "OK" else None)
 
     # A just-created Runtime's Jupyter proxy may not answer yet (live run 8:
     # the first kernel POST timed out, leaving its result uncertain). Waiting on
@@ -700,7 +675,7 @@ class ColabJupyterInference:
             value = _loads(raw.decode("utf-8"))
             keys = {"execution_id", "run_id", "index", "input_sha256", "complete", "error_code",
                     "device", "compute_type", "gpu_error", "silence", "payload", "duration_seconds",
-                    "diagnostic", "timestamp_corrections"}
+                    "diagnostic"}
             if (not isinstance(value, dict) or set(value) != keys or value["complete"] is not True
                     or value["execution_id"] != self.execution_id or value["run_id"] != self._transfer.run_id
                     or type(value["index"]) is not int or value["index"] != record.index
@@ -709,8 +684,7 @@ class ColabJupyterInference:
             if value["error_code"] is not None:
                 allowed = {"INPUT_MISSING", "INPUT_INTEGRITY_MISMATCH", "MODEL_INSTALL_REQUIRED",
                            "MODEL_LOAD_FAILED", "CUDA_FAILED", "GPU_UNAVAILABLE", "KERNEL_EXECUTION_FAILED", "RESULT_INVALID"}
-                if (value["error_code"] not in allowed or value["payload"] is not None
-                        or value["timestamp_corrections"] != []):
+                if value["error_code"] not in allowed or value["payload"] is not None:
                     raise ResultViolation("invalid_error_envelope")
                 token = getattr(getattr(self._client, "_info", None), "token", None)
                 value["diagnostic"] = sanitize_diagnostic(value["diagnostic"], (token,))
@@ -725,28 +699,10 @@ class ColabJupyterInference:
             if self._require_cuda and (value["device"] != "cuda" or value["gpu_error"] is not None):
                 raise InferenceError(InferenceCode.GPU_UNAVAILABLE)
             payload = value["payload"]
-            if (not isinstance(payload, dict) or set(payload) != {"text", "language", "segments"}
-                    or payload["language"] != "ko" or not isinstance(payload["text"], str)
-                    or not isinstance(payload["segments"], list)):
-                raise ResultViolation("payload_schema")
-            previous = None
-            for number, segment in enumerate(payload["segments"]):
-                if not isinstance(segment, dict) or set(segment) != {"start", "end", "text"}:
-                    raise ResultViolation("segment_schema", segment=number)
-                if not isinstance(segment["text"], str) or not segment["text"].strip():
-                    raise ResultViolation("empty_text", segment=number)
-                try:
-                    segment["end"] = checked_end(segment["start"], segment["end"], previous, value["duration_seconds"])
-                except ResultViolation as exc:
-                    exc.facts.setdefault("segment", number)
-                    raise
-                previous = segment
-            _check_corrections(value["timestamp_corrections"], payload["segments"], value["duration_seconds"])
-            check_size(payload["segments"], len(payload["text"].encode("utf-8")), complete=True)
-            if (payload["text"] != "".join(s["text"] for s in payload["segments"])
-                    or value["silence"] != (not payload["segments"])):
+            # Identity, input, schema and size only; time and content policy is local.
+            check_raw_payload(payload)
+            if payload["language"] != "ko" or value["silence"] != (not payload["segments"]):
                 raise ResultViolation("payload_mismatch")
-            TranscriptionResult.from_engine_payload(payload)
             return value
         except InferenceError:
             raise

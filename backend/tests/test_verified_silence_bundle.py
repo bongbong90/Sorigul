@@ -219,8 +219,9 @@ def test_failure_partial_cleanup_or_invalid_duration_cannot_promote_silence(env,
                 assert "cleanup_complete" not in result[SILENCE_MARKER]
 
 
+@pytest.mark.parametrize("raw_kept", [False, True])
 @pytest.mark.parametrize("fault", [None, "missing", "hash", "revision", "duration", "index"])
-def test_failed_silence_cache_requires_explicit_matching_chunk_evidence(env, fault):
+def test_failed_silence_cache_requires_explicit_matching_chunk_evidence(env, fault, raw_kept):
     resolver = silence_job(env)
     env.mock.server.upload_failure = 1
     first = execute(env, create(env), resolver)
@@ -240,10 +241,14 @@ def test_failed_silence_cache_requires_explicit_matching_chunk_evidence(env, fau
     elif fault == "index":
         chunk[SILENCE_MARKER]["index"] = 1
     cache.write_text(json.dumps(value), encoding="utf-8")
+    if not raw_kept:
+        (cache.parent / "raw" / "00000.json").unlink()
     env.mock.server.upload_failure = None
     second = execute(env, create(env), resolver)
     assert second.status is FileStatus.DONE
-    assert len(env.mock.ml.decodes) == (2 if fault is None else 3)
+    # A tampered chunk marker is never reused; the separately bound raw GPU
+    # response (silence flag + decoded length) restores it without a decode (#290).
+    assert len(env.mock.ml.decodes) == (2 if fault is None or raw_kept else 3)
     payload = json.loads(env.source.with_suffix(".json").read_text(encoding="utf-8"))
     assert payload[SILENCE_MARKER]["scope"] == "file"
 

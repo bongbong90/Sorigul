@@ -556,16 +556,24 @@ def test_overshooting_boundary_row_completes_job_with_numeric_diagnostics(env, m
     assert "경계 문장" in paths.txt.read_text(encoding="utf-8")
     assert "00:05:00,000" in paths.srt.read_text(encoding="utf-8")
     correction, = [json.loads(e.message) for e in finished.events if e.category == "ColabTimestampCorrection"]
-    assert correction == {"chunk": 0, "chunk_start": 0.0, "segment": 1, "start": 299.0, "end": 304.5,
+    assert correction == {"chunk": 0, "chunk_start": 0.0, "total": 1, "segment": 1, "condition": "end_past_audio",
+                          "start": 299.0, "end": 304.5, "duration": 300.0, "corrected_start": 299.0,
                           "corrected_end": 300.0, "overshoot": 4.5}
     log = (env.root / "app-data" / "logs" / "core.log").read_text(encoding="utf-8")
     assert "ColabTimestampCorrection" in log and "경계" not in log
 
 
+_CORRECTION = {"chunk": 0, "chunk_start": 0.0, "total": 1, "segment": 1, "condition": "end_past_audio",
+               "start": 1.0, "end": 2.0, "duration": 1.5, "corrected_start": 1.0, "corrected_end": 1.5,
+               "overshoot": 0.5}
+
+
 @pytest.mark.parametrize("message", [
     "not json", json.dumps({"chunk": 0}),
-    json.dumps({"chunk": 0, "chunk_start": 0.0, "segment": 1, "start": 1.0, "end": 2.0,
-                "corrected_end": 1.5, "overshoot": "전사 내용"}),
+    json.dumps(dict(_CORRECTION, overshoot="전사 내용")),
+    json.dumps(dict(_CORRECTION, condition="전사 내용")),
+    json.dumps(dict(_CORRECTION, condition="end_past_audio,end_past_audio")),
+    json.dumps(dict(_CORRECTION, text="전사 내용")),
     json.dumps({"boundary": 300.0, "prev_chunk": 0, "prev_segment": 0, "prev_end": 1.0, "next_chunk": 1,
                 "next_start": 1.0, "condition": "전사 내용"}),
 ])
@@ -573,3 +581,9 @@ def test_numeric_event_rejects_text_or_shape_drift(message):
     from src.engines.official_colab import _numeric_event
     category = "ColabBoundaryCheck" if "boundary" in message else "ColabTimestampCorrection"
     assert _numeric_event(category, message) is None
+
+
+def test_numeric_event_accepts_known_correction_kinds():
+    from src.engines.official_colab import _numeric_event
+    value = dict(_CORRECTION, condition="start_past_audio,end_past_audio")
+    assert json.loads(_numeric_event("ColabTimestampCorrection", json.dumps(value))) == value
