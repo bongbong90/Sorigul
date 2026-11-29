@@ -48,6 +48,7 @@ import os
 import re
 import stat
 import threading
+import time
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -105,10 +106,30 @@ _HALT_CODES = frozenset({TransferCode.AUTH_REJECTED, TransferCode.POLICY_REJECTE
                          TransferCode.RATE_LIMITED})
 
 
+class TransferFailure(str, Enum):
+    """What went wrong with one request (#296). Diagnostic only: the transfer
+    status/ownership rules decide what may happen next, never this value."""
+    TIMEOUT = "TIMEOUT"                          # no reply within the request timeout
+    CONNECTION = "CONNECTION"                    # connection refused or dropped
+    TRANSPORT = "TRANSPORT"                      # other transport/TLS/OS failure
+    RESPONSE_UNREADABLE = "RESPONSE_UNREADABLE"  # reply too large or not JSON
+    HTTP_STATUS = "HTTP_STATUS"                  # reply with an unexpected status
+    RESPONSE_INVALID = "RESPONSE_INVALID"        # expected status, wrong model
+
+
+_CLIENT_FAILURES = {
+    "NETWORK_TIMEOUT": TransferFailure.TIMEOUT,
+    "CONNECTION_REJECTED": TransferFailure.CONNECTION,
+    "TRANSPORT_FAILED": TransferFailure.TRANSPORT,
+    "STATE_UNCERTAIN": TransferFailure.RESPONSE_UNREADABLE,
+}
+
+
 class TransferError(Exception):
-    def __init__(self, code):
+    def __init__(self, code, *, failure=None, elapsed_ms=None):
         super().__init__(code.value)
         self.code = code
+        self.failure, self.elapsed_ms = failure, elapsed_ms
 
 
 class TransferStatus(str, Enum):
@@ -149,6 +170,13 @@ class FileTransferRecord:
     attempts: int
     remote_deleted: bool = False
     ownership: RemoteOwnership = RemoteOwnership.NONE  # only OWNED is ever deleted
+    # Failed request facts (#296): 1-based PUT number (0 = the preflight GET),
+    # its elapsed time, the HTTP status if a reply arrived, and the failure kind.
+    failed_request: int | None = None
+    failure: TransferFailure | None = None
+    http_status: int | None = None
+    request_elapsed_ms: int | None = None
+    reconciled: bool = False  # reconcile() ran its read-only SHA256 check
 
     @property
     def completed(self):
@@ -215,9 +243,10 @@ class _ChunkSequence:
 
 
 class _Fail(Exception):
-    def __init__(self, code, uncertain=False):
+    def __init__(self, code, uncertain=False, *, failure=None, status=None, elapsed_ms=None):
         super().__init__(code.value)
         self.code, self.uncertain = code, uncertain
+        self.failure, self.status, self.elapsed_ms = failure, status, elapsed_ms
 
 
 def _status_code(status):
@@ -248,7 +277,8 @@ class ColabJupyterFileTransfer:
                  refresh_connection: Callable[[], ConnectionInfo] | None = None,
                  http_request=_http_request, chunk_bytes=DEFAULT_CHUNK_BYTES,
                  request_timeout=30.0,
-                 utcnow=lambda: datetime.now(timezone.utc), cancel_requested=lambda: False):
+                 utcnow=lambda: datetime.now(timezone.utc), cancel_requested=lambda: False,
+                 monotonic=time.monotonic):
         if (type(chunk_bytes) is not int
                 or not MIN_CHUNK_BYTES <= chunk_bytes <= MAX_CHUNK_BYTES):
             raise ValueError("Invalid chunk size")
@@ -272,6 +302,8 @@ class ColabJupyterFileTransfer:
         self._timeout = float(request_timeout)
         self._utcnow = utcnow
         self._cancel_requested = cancel_requested
+        self._monotonic = monotonic
+        self.last_elapsed_ms = None
         self._lock = threading.RLock()
         self._cancel = threading.Event()
         self._prepared = False
@@ -343,16 +375,24 @@ class ColabJupyterFileTransfer:
         url = self._base_url + "/api/contents/" + quote(path, safe="/") + query
         headers = {"X-Colab-Runtime-Proxy-Token": self._info.token,
                    "Content-Type": "application/json"}
+        started = self._monotonic()
         try:
-            return self._http_request(method, url, headers, body, self._timeout)
+            reply = self._http_request(method, url, headers, body, self._timeout)
         except JupyterClientError as exc:
             code = {"NETWORK_TIMEOUT": TransferCode.NETWORK_TIMEOUT,
                     "CONNECTION_REJECTED": TransferCode.CONNECTION_REJECTED}.get(
                         exc.code.value, TransferCode.STATE_UNCERTAIN)
-            raise TransferError(code) from None
+            raise TransferError(code, failure=_CLIENT_FAILURES.get(exc.code.value, TransferFailure.TRANSPORT),
+                                elapsed_ms=self._elapsed_ms(started)) from None
         except Exception:
             # Never chain raw transport exceptions (they may carry URL/token).
-            raise TransferError(TransferCode.STATE_UNCERTAIN) from None
+            raise TransferError(TransferCode.STATE_UNCERTAIN, failure=TransferFailure.TRANSPORT,
+                                elapsed_ms=self._elapsed_ms(started)) from None
+        self.last_elapsed_ms = self._elapsed_ms(started)
+        return reply
+
+    def _elapsed_ms(self, started):
+        return max(0, round((self._monotonic() - started) * 1000))
 
     def _check_open(self):
         if self._closed:
@@ -483,8 +523,9 @@ class ColabJupyterFileTransfer:
         ownership = RemoteOwnership.NONE
         all_sent = False
         size_confirmed = False
+        request = 0  # 0 = preflight GET, then the 1-based PUT number
 
-        def record(status, integrity=IntegrityLevel.NONE, error=None, verify_error=None):
+        def record(status, integrity=IntegrityLevel.NONE, error=None, verify_error=None, fail=None):
             return FileTransferRecord(
                 index=index, remote_path=remote,
                 size=snapshot.size if snapshot else None,
@@ -492,7 +533,14 @@ class ColabJupyterFileTransfer:
                 chunks_total=chunks_total, chunks_acknowledged=acked,
                 status=status, integrity=integrity, error_code=error,
                 verification_error=verify_error, remote_may_exist=remote_may_exist,
-                all_chunks_sent=all_sent, attempts=attempts, ownership=ownership)
+                all_chunks_sent=all_sent, attempts=attempts, ownership=ownership,
+                failed_request=request if fail is not None and fail.elapsed_ms is not None else None,
+                failure=fail.failure if fail is not None else None,
+                http_status=fail.status if fail is not None else None,
+                request_elapsed_ms=fail.elapsed_ms if fail is not None else None)
+
+        def answered(code, failure, status, uncertain=False):
+            return _Fail(code, uncertain, failure=failure, status=status, elapsed_ms=self.last_elapsed_ms)
 
         try:
             snapshot = self._inspect_local(local)
@@ -501,11 +549,12 @@ class ColabJupyterFileTransfer:
             try:
                 status, _ = self._request("GET", remote, query="?content=0")
             except TransferError as exc:
-                raise _Fail(exc.code) from None
+                raise _Fail(exc.code, failure=exc.failure, elapsed_ms=exc.elapsed_ms) from None
             if status == 200:
-                raise _Fail(TransferCode.REMOTE_EXISTS)  # never overwrite
+                raise answered(TransferCode.REMOTE_EXISTS, None, status)  # never overwrite
             if status != 404:
-                raise _Fail(_status_code(status) or TransferCode.RESPONSE_INVALID)
+                raise answered(_status_code(status) or TransferCode.RESPONSE_INVALID,
+                               TransferFailure.HTTP_STATUS, status)
 
             digest = hashlib.sha256()
             offset = 0
@@ -535,6 +584,7 @@ class ColabJupyterFileTransfer:
                         remote_may_exist = True
                         ownership = RemoteOwnership.UNCERTAIN
                     all_sent = number == chunks_total
+                    request = number
                     try:
                         status, payload = self._request("PUT", remote, body)
                     except TransferError as exc:
@@ -544,7 +594,8 @@ class ColabJupyterFileTransfer:
                                 remote_may_exist = False
                                 ownership = RemoteOwnership.NONE
                             raise _Fail(TransferCode.CANCELLED) from None
-                        raise _Fail(TransferCode.STATE_UNCERTAIN, uncertain=True) from None
+                        raise _Fail(TransferCode.STATE_UNCERTAIN, uncertain=True, failure=exc.failure,
+                                    elapsed_ms=exc.elapsed_ms) from None
                     finally:
                         del body
                     if status != (201 if number == 1 else 200):
@@ -553,15 +604,15 @@ class ColabJupyterFileTransfer:
                             # the server saved over it. Not ours: never delete, retry,
                             # move or promote it.
                             ownership = RemoteOwnership.CONFLICT
-                            raise _Fail(TransferCode.REMOTE_EXISTS, uncertain=True)
+                            raise answered(TransferCode.REMOTE_EXISTS, TransferFailure.HTTP_STATUS, status, True)
                         fatal = _status_code(status)
                         if status is not None and 400 <= status < 500:
                             all_sent = False  # a 4xx reply means this chunk was not applied
                             if number == 1:
                                 remote_may_exist = False
                                 ownership = RemoteOwnership.NONE
-                            raise _Fail(fatal or TransferCode.UPLOAD_REJECTED)
-                        raise _Fail(TransferCode.STATE_UNCERTAIN, uncertain=True)
+                            raise answered(fatal or TransferCode.UPLOAD_REJECTED, TransferFailure.HTTP_STATUS, status)
+                        raise answered(TransferCode.STATE_UNCERTAIN, TransferFailure.HTTP_STATUS, status, True)
                     is_final = number == chunks_total
                     # ContentsManager documents intermediate models as unreliable.
                     # Only the first PUT's ownership proof and the final saved
@@ -571,7 +622,8 @@ class ColabJupyterFileTransfer:
                     if number == 1 or is_final:
                         if not (isinstance(payload, dict) and payload.get("path") == remote
                                 and payload.get("type") == "file"):
-                            raise _Fail(TransferCode.RESPONSE_INVALID, uncertain=True)
+                            raise answered(TransferCode.RESPONSE_INVALID, TransferFailure.RESPONSE_INVALID,
+                                           status, True)
                     if number == 1:
                         ownership = RemoteOwnership.OWNED  # 201 + matching model
                     offset += expected
@@ -581,7 +633,8 @@ class ColabJupyterFileTransfer:
                             if reported != snapshot.size:
                                 # Only final metadata can detect remote loss or
                                 # duplication; interim sizes prove no byte count.
-                                raise _Fail(TransferCode.INTEGRITY_MISMATCH)
+                                raise answered(TransferCode.INTEGRITY_MISMATCH, TransferFailure.RESPONSE_INVALID,
+                                               status)
                             size_confirmed = True
                     sequence.acknowledge(number)
                     acked = number
@@ -594,7 +647,7 @@ class ColabJupyterFileTransfer:
         except _Fail as fail:
             self._halt_if_fatal(fail.code)
             status = TransferStatus.STATE_UNCERTAIN if fail.uncertain else TransferStatus.FAILED
-            return record(status, error=fail.code)
+            return record(status, error=fail.code, fail=fail)
         except TransferError as exc:
             return record(TransferStatus.FAILED, error=exc.code)
 
@@ -652,9 +705,9 @@ class ColabJupyterFileTransfer:
             if verified is IntegrityLevel.CONTENT_SHA256:
                 updated = replace(current, status=TransferStatus.VERIFIED,
                                   integrity=verified, chunks_acknowledged=current.chunks_total,
-                                  verification_error=None)
+                                  verification_error=None, reconciled=True)
             else:
-                updated = replace(current, verification_error=error)
+                updated = replace(current, verification_error=error, reconciled=True)
             self._records[index] = updated
             return updated
 

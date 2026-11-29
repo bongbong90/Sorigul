@@ -139,6 +139,28 @@ def normalize_rows(segments, duration):
     return rows, corrections
 
 
+# --- quality (diagnostic only) ---------------------------------------------
+
+# A phrase decoded past the audio end that, once clipped, covers less real
+# audio than the timestamp slack. The zero-padded last Whisper window commonly
+# produces such closing phrases (installed run 2026-11-29, chunk 5: "시청해주셔서
+# 감사합니다." at 299.98-329.96 s, absent from the Local reference) (#296).
+TEXT_BEYOND_AUDIO = "text_beyond_audio"
+QUALITY_KINDS = (TEXT_BEYOND_AUDIO,)
+
+
+def quality_findings(corrections):
+    """Rows to review, derived from the time corrections. Diagnostic only: the
+    text is never changed, dropped or used to fail a chunk."""
+    findings = []
+    for item in corrections:
+        if ((END_PAST_AUDIO in item["kinds"] or START_PAST_AUDIO in item["kinds"])
+                and item["corrected_end"] - item["corrected_start"] < TIMESTAMP_SLACK):
+            findings.append({"condition": TEXT_BEYOND_AUDIO, **{k: item[k] for k in (
+                "segment", "start", "end", "corrected_start", "corrected_end", "duration", "overshoot")}})
+    return findings
+
+
 # --- content ---------------------------------------------------------------
 
 def repeated_phrase(rows):

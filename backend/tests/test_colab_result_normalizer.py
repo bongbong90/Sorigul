@@ -98,3 +98,17 @@ def test_invariants_accept_zero_length_and_reject_unnormalized_rows():
         with pytest.raises(ResultViolation) as error:
             check_normalized(start, end, None, 10.0)
         assert str(error.value) == condition
+
+
+def test_quality_flag_marks_text_left_past_the_audio_without_changing_rows():
+    from src.services.colab_result_normalizer import TEXT_BEYOND_AUDIO, quality_findings
+    raw = rows((280.0, 299.98, "앞"), (299.98, 329.96, " 시청해주셔서 감사합니다."))
+    out, corrections = normalize_rows(raw, 300.0)
+    assert [r["text"] for r in out] == ["앞", " 시청해주셔서 감사합니다."]
+    findings = quality_findings(corrections)
+    assert findings == [{"condition": TEXT_BEYOND_AUDIO, "segment": 1, "start": 299.98, "end": 329.96,
+                         "corrected_start": 299.98, "corrected_end": 300.0, "duration": 300.0,
+                         "overshoot": 29.96}]
+    # A clipped row that still spans real audio, and every other correction kind, are not flagged.
+    assert quality_findings(normalize_rows(rows((294.0, 300.02, "긴 문장")), 300.0)[1]) == []
+    assert quality_findings(normalize_rows(rows((3.0, 5.0, "a"), (2.0, 1.0, " b")), 10.0)[1]) == []

@@ -485,6 +485,16 @@ class TranscriptionRunner:
         if not clean:
             try:
                 self._event(job_id, "error", "Colab", REMOTE_CLEANUP_UNCONFIRMED_MESSAGE)
+
+                # The engine's error says why the run stopped; an unconfirmed
+                # Runtime deletion is a separate fact the Job must also show (#296).
+                def mutation(job: JobModel):
+                    if job.error and REMOTE_CLEANUP_UNCONFIRMED_MESSAGE not in job.error:
+                        job.error = job.error + " " + REMOTE_CLEANUP_UNCONFIRMED_MESSAGE
+                    elif not job.error:
+                        job.error = REMOTE_CLEANUP_UNCONFIRMED_MESSAGE
+
+                self.job_manager.mutate_job(job_id, mutation)
             except Exception:
                 # The ownership store already holds the unresolved record and
                 # blocks the next launch; the Job event is best effort.
