@@ -226,12 +226,13 @@ class ColabFullFilePipeline:
                 or result.text != "".join(s.text for s in result.segments)):
             raise ResultViolation("payload_mismatch")
         duration = result.metadata.get("duration_seconds")
+        expected = chunk.measured_tail_seconds or chunk.duration_seconds
         legacy = cached and duration is None
         if legacy:
-            duration = chunk.duration_seconds
+            duration = expected
         else:
             check_duration(duration)
-            if not chunk.duration_seconds - TIMESTAMP_SLACK <= duration <= chunk.duration_seconds + TIMESTAMP_SLACK:
+            if not expected - TIMESTAMP_SLACK <= duration <= expected + TIMESTAMP_SLACK:
                 raise ResultViolation("decoded_duration_mismatch")
         rows = []
         for segment in result.segments:
