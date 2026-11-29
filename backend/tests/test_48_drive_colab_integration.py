@@ -231,6 +231,9 @@ def test_real_split_preserves_short_audio_and_excludes_header_only_tail(tmp_path
         # The segment muxer may emit a final decodable frame from encoder
         # padding; the seek-based path can instead produce an ID3-only file.
         assert count <= len(chunks) <= count + int(fallback)
+        if fallback:
+            tail = chunks[-1]
+            assert tail.measured_tail_seconds == min(duration(AudioMetadataService(), tail.path), 300)
         for chunk in chunks:
             # Decode every retained output: FakeModel alone cannot detect
             # an ID3-only MP3 generated from encoder padding at 300/600s.

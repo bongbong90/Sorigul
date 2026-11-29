@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import List, Optional, Protocol
 
@@ -159,6 +159,8 @@ class AudioChunk:
     path: Path
     start_seconds: float
     duration_seconds: float
+    # Segment-mode plans retain their original nominal length for cache identity.
+    measured_tail_seconds: Optional[float] = None
 
 
 class AudioSplitter(Protocol):
@@ -327,6 +329,13 @@ class FFmpegAudioSplitter:
 
                 start = float(index * chunk_seconds)
                 chunks.append(AudioChunk(index, path, start, float(chunk_seconds)))
+
+            if chunks:
+                from src.services.audio_metadata import AudioMetadataService
+                tail = chunks[-1]
+                measured = AudioMetadataService().duration_seconds(tail.path)
+                if measured is not None:
+                    chunks[-1] = replace(tail, measured_tail_seconds=min(measured, chunk_seconds))
 
             if not chunks:
                 raise EngineError(
