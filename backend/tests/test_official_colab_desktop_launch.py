@@ -142,6 +142,9 @@ def env(tmp_path, monkeypatch, ml):
 
     def pipeline_factory(ownership, cache, **provisioning_options):
         splitter = Splitter(tmp_path / f"split-{len(pipelines)}", durations["value"])
+        # The shared fake kernel decodes each chunk to its planned length (#291);
+        # it must see the same durations the splitter produced.
+        server.ws.durations = durations["value"]
         pipeline = ColabFullFilePipeline(ownership, cache, splitter=splitter,
                                          http_request=http, ws_connect=server.connect, **provisioning_options)
         pipelines.append(pipeline)

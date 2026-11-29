@@ -30,12 +30,15 @@ def trusted_test_silence(source):
     return result
 
 
-def silence_job(env, durations=(300.0, 12.0)):
+def silence_job(env, durations=(300.0, 12.0), decoded=None):
     env.mock.server.silent = set(range(len(durations)))
     original = env.mock.pipeline
     def pipeline(*args, **kwargs):
         result = original(*args, **kwargs)
         result.splitter.durations = durations
+        # The fake kernel decodes each chunk to these lengths (#291); a fault
+        # injects a wrong decoded length here, not on the model object.
+        env.mock.server.ws.durations = decoded or durations
         return result
     env.mock.pipeline = pipeline
     return env.resolver()
@@ -55,7 +58,7 @@ def test_full_silence_job_done_and_fresh_scanner_done(env, durations):
     marker = payload[SILENCE_MARKER]
     assert marker["scope"] == "file" and marker["status"] == "complete"
     assert marker["chunks_verified"] == len(durations)
-    assert marker["duration_seconds"] == env.mock.ml.duration * len(durations)  # actual decoded durations
+    assert marker["duration_seconds"] == sum(env.mock.server.ws.durations)  # actual decoded durations
     assert marker["cleanup_complete"] is True
     assert env.source.read_bytes() == source
     assert FileScanner(str(env.source.parent)).check_bundle(env.source) is BundleStatus.DONE
@@ -198,15 +201,13 @@ def test_legacy_three_path_bundle_value_contract_is_unchanged(env):
 
 @pytest.mark.parametrize("fault", ["decode", "partial", "cleanup", "duration"])
 def test_failure_partial_cleanup_or_invalid_duration_cannot_promote_silence(env, fault):
-    resolver = silence_job(env)
+    resolver = silence_job(env, decoded=(0.0, 12.0) if fault == "duration" else None)
     if fault == "decode":
         env.mock.server.fail_decode = 0
     elif fault == "partial":
         env.mock.server.mutate = lambda raw: raw.replace(b'"complete": true', b'"complete": false')
     elif fault == "cleanup":
         env.mock.server.delete_status = 500
-    else:
-        env.mock.ml.duration = 0
     finished = execute(env, create(env), resolver)
     assert finished.status is FileStatus.FAILED
     assert not env.source.with_suffix(".json").exists()
