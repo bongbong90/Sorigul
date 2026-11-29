@@ -101,6 +101,7 @@ class SharedWire:
         params = ast.literal_eval(ast.parse(message["content"]["code"]).body[-1].value.args[0])
         self.index = params.get("index")
         if self.index is not None:
+            self.model.duration = self.durations[self.index]
             self.model.rows = ([] if self.index in self.server.silent else [
                 SimpleNamespace(start=0.2, end=1.2, text=f"한국어 조각 {self.index}")])
             self.model.decode_fail = self.index == self.server.fail_decode
@@ -213,6 +214,7 @@ def setup(tmp_path, monkeypatch, ml):
     cache = ColabRecoveryCache(tmp_path / "recovery")
     splitters, pipelines = [], []
     def pipeline(durations=(300.0, 12.0)):
+        server.ws.durations = durations
         splitter = Splitter(tmp_path / f"split-{len(splitters)}", durations)
         splitters.append(splitter)
         instance = ColabFullFilePipeline(owner, cache, splitter=splitter,
@@ -233,6 +235,31 @@ def run(setup, pipeline=None, token=None, progress=None):
 
 def workers(setup):
     return [m for m in setup.server.ws.sent if "_sorigul_receipt = _sorigul_worker(" in m["content"]["code"]]
+
+
+@pytest.mark.parametrize("decoded", [2.0, 12.151, 11.849, 300.0])
+def test_final_chunk_rejects_wrong_decoded_length(setup, decoded):
+    pipeline = setup.pipeline()
+    setup.server.ws.durations = (300.0, decoded)
+    with pytest.raises(PipelineError) as exc:
+        run(setup, pipeline)
+    assert exc.value.code == "CHUNK_RESULT_INVALID"
+    assert pipeline.last_report.completed_indices == (0,)
+
+
+def test_final_chunk_keeps_words_in_mp3_padding(setup):
+    from src.domain.transcription import TranscriptionResult
+    from src.engines.colab import DirectColabEngine
+
+    chunk = AudioChunk(1, Path("tail.mp3"), 300.0, 12.0)
+    result = TranscriptionResult.from_engine_payload({
+        "language": "ko", "text": "끝", "duration_seconds": 12.04,
+        "segments": [{"start": 12.01, "end": 12.10, "text": "끝"}],
+    })
+    checked = ColabFullFilePipeline._validate_result(result, chunk)
+    merged = DirectColabEngine._merge([chunk], {1: checked})
+    assert merged.text == merged.segments[0].text == "끝"
+    assert (merged.segments[0].start, merged.segments[0].end) == (312.01, 312.04)
 
 
 @pytest.mark.parametrize("durations", [(12.0,), (300.0, 12.0), (300.0, 300.0, 12.0)])

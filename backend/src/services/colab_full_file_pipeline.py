@@ -21,7 +21,10 @@ from src.domain.transcription import (
     SILENCE_MARKER, TranscriptionResult, validate_silence_marker,
 )
 from src.engines.colab import CHUNK_SECONDS, ColabRecoveryCache, DirectColabEngine, FFmpegAudioSplitter
-from src.services.colab_inference_worker import MAX_RESULT_BYTES, MODEL_REVISION, PACKAGES, ResultViolation, check_duration, check_size, checked_end
+from src.services.colab_inference_worker import (
+    MAX_RESULT_BYTES, MODEL_REVISION, PACKAGES, TIMESTAMP_SLACK,
+    ResultViolation, check_duration, check_size, checked_end,
+)
 from src.services.colab_jupyter_client import _connect_ws, _http_request
 from src.services.colab_jupyter_files import (
     ColabJupyterFileTransfer, RemoteOwnership, TransferCode, TransferError, TransferStatus,
@@ -228,6 +231,8 @@ class ColabFullFilePipeline:
             duration = chunk.duration_seconds
         else:
             check_duration(duration)
+            if not chunk.duration_seconds - TIMESTAMP_SLACK <= duration <= chunk.duration_seconds + TIMESTAMP_SLACK:
+                raise ResultViolation("decoded_duration_mismatch")
         rows = []
         for segment in result.segments:
             if not segment.text.strip() or segment.metadata:
