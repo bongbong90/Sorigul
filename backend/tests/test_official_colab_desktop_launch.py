@@ -27,7 +27,7 @@ from src.services.job_manager import JobManager
 from src.services.official_colab_launcher import (
     FailClosedLaunchAuthorizer, LaunchCredentials, OfficialColabLauncher,
 )
-from src.services.output_bundle import BundlePaths, OutputBundleValidator
+from src.services.output_bundle import BundlePaths, OutputBundleValidator, OutputBundleWriter
 from src.services.settings import SettingsManager
 from src.services.transcription_runner import (
     BackgroundExecutionService, DefaultEngineResolver, TranscriptionRunner,
@@ -611,3 +611,73 @@ def test_user_stop_during_gpu_wait_fails_with_cleanup_and_no_second_post(env):
     assert failed_with(env, finished) == "OFFICIAL_COLAB_GPU_ALLOCATION_CANCELLED"
     assert "사용자가 중지" in finished.error
     assert len(posts(env)) == 1 and unresolved == [True]
+
+
+# #290 raw-first: no Runtime when stored results suffice; cache until commit ------
+
+class FailingCommitWriter(OutputBundleWriter):
+    def commit(self, *args, **kwargs):
+        raise OSError("disk full")
+
+
+def run_with_writer(env, job, writer):
+    runner = TranscriptionRunner(env.manager, env.routes.engine_resolver, output_writer=writer)
+    runner.run(job.job_id, CancellationToken())
+    return env.manager.get_job(job.job_id)
+
+
+def test_output_failure_keeps_results_and_next_job_needs_no_runtime(env):
+    env.install()
+    env.durations["value"] = (300.0, 12.0)
+    first = run_with_writer(env, create(env), FailingCommitWriter())
+    assert first.status is FileStatus.FAILED and not BundlePaths.final_for(env.source).txt.exists()
+    assert len(posts(env)) == 1 and len(deletes(env)) == 1 and len(env.ml.decodes) == 2
+    cache_dir = env.pipelines[0].cache._file_dir(env.source)
+    assert (cache_dir / "manifest.json").exists() and len(list((cache_dir / "raw").iterdir())) == 2
+    second = run(env, create(env))
+    assert second.status is FileStatus.DONE
+    assert len(posts(env)) == 1 and len(deletes(env)) == 1  # no Runtime created or deleted
+    assert len(env.ml.decodes) == 2  # no GPU decode
+    assert BundlePaths.final_for(env.source).txt.read_text(encoding="utf-8") == "한국어 조각 0\n한국어 조각 1"
+    assert not cache_dir.exists()  # released only after the committed bundle
+    assert all(r.state is OwnershipState.CLEANED for r in records(env))
+
+
+def test_existing_done_bundle_creates_no_runtime(env):
+    env.install()
+    env.durations["value"] = (42.0,)
+    assert run(env, create(env)).status is FileStatus.DONE
+    job = forged(env)  # bypasses the API's own DONE exclusion
+    finished = run(env, job)
+    assert finished.status is FileStatus.DONE
+    assert len(posts(env)) == 1 and len(env.ml.decodes) == 1
+
+
+def test_mixed_job_creates_one_runtime_and_decodes_only_missing_chunks(env):
+    env.install()
+    env.durations["value"] = (42.0,)
+    first = run_with_writer(env, create(env), FailingCommitWriter())
+    assert first.status is FileStatus.FAILED and len(env.ml.decodes) == 1
+    second_source = add_source(env, 2)
+    job = create(env, file_ids=[env.source.stem, second_source.stem])
+    finished = run(env, job)
+    assert finished.status is FileStatus.DONE and finished.done_files == 2
+    assert len(posts(env)) == 2  # one more Runtime, for the file that needs GPU
+    assert len(env.ml.decodes) == 2  # the first file came from its stored result
+
+
+def test_stored_result_still_requires_cost_confirmation_gate(env):
+    env.install()
+    env.durations["value"] = (42.0,)
+    run_with_writer(env, create(env), FailingCommitWriter())
+
+    class Blocked(ApprovingAuthorizer):
+        def static_blockers(self):
+            return ["COST_USER_CONFIRMATION_REQUIRED"]
+    env.install(authorizer=Blocked())
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException):
+        create(env)  # the API refuses first
+    finished = run(env, forged(env))  # and the launcher gates a persisted Job too
+    assert finished.status is FileStatus.FAILED and env.launch_errors[-1] == "OFFICIAL_COLAB_LAUNCH_BLOCKED"
+    assert len(posts(env)) == 1

@@ -21,65 +21,29 @@ PACKAGES = {"faster-whisper": "1.2.1", "ctranslate2": "4.6.0", "huggingface-hub"
             "nvidia-cublas-cu12": "12.4.5.8"}
 MODEL_REPOSITORY = "Systran/faster-whisper-large-v3"
 MODEL_REVISION = "edaa852ec7e145841d8ffdb056a99866b5f0a478"
-# The same source runs in the standalone kernel and in both local validators.
+# Transport limits, shared by the standalone kernel and the local client. The
+# worker reports raw decoder rows; every result policy lives locally in
+# colab_result_normalizer.py (#290), applied after the raw response is stored.
 RESULT_CONTRACT = r'''
 import math
 
 MAX_TEXT_BYTES = 128 * 1024
 MAX_ROWS = 4000
-# Raw decoder output may end past the decoded audio (#290): faster-whisper 1.2.1
-# never clips the last window's timestamp tokens to the audio length (the 30 s
-# input window is zero-padded). The worker therefore normalizes an end that
-# overshoots by at most one Whisper window, for a segment that starts inside the
-# audio, and reports each correction. Every later validator (client download,
-# pipeline, cache) receives normalized rows and keeps the strict slack.
-WHISPER_WINDOW_SECONDS = 30.0
-MAX_END_CORRECTIONS = 32
 # JSON may escape each text byte sixfold and includes two copies of the text.
-MAX_RESULT_BYTES = 12 * MAX_TEXT_BYTES + 160 * MAX_ROWS + 160 * MAX_END_CORRECTIONS + 4096
-TIMESTAMP_SLACK = 0.15
+MAX_RESULT_BYTES = 12 * MAX_TEXT_BYTES + 160 * MAX_ROWS + 4096
 
 class ResultViolation(ValueError):
-    # str(exc) stays the bare condition; facts carry finite numbers only.
     def __init__(self, condition, **facts):
         super().__init__(condition)
-        self.facts = {k: v for k, v in facts.items()
-                      if type(v) is int or (type(v) is float and math.isfinite(v))}
+        self.facts = {k: v for k, v in facts.items() if type(v) is int}
 
-def check_duration(duration):
-    if type(duration) not in (int, float) or not math.isfinite(duration) or not 0 < duration <= 301:
-        raise ResultViolation("duration_invalid")
-def checked_end(start, end, previous, duration, allowance=TIMESTAMP_SLACK):
-    if any(type(v) not in (float, int) or not math.isfinite(v) for v in (start, end)):
-        raise ResultViolation("timestamp_invalid")
-    facts = {"start": round(float(start), 3), "end": round(float(end), 3), "duration": round(float(duration), 3)}
-    if end < start or (previous and (start < previous["start"] or end < previous["end"])):
-        raise ResultViolation("timestamp_reversed", **facts)
-    if start < 0 or end == start:
-        raise ResultViolation("interval_invalid", **facts)
-    if start >= duration:
-        raise ResultViolation("start_beyond_duration", **facts)
-    if end > duration + allowance:
-        raise ResultViolation("end_beyond_duration", overshoot=round(float(end - duration), 3), **facts)
-    return min(end, duration)
-
-def repeated_phrase(rows):
-    # Require a short, exactly periodic phrase across the result. Length or
-    # frequent vocabulary alone is insufficient evidence of a decoding loop.
-    text = " ".join(" ".join(row["text"] for row in rows).split())
-    for candidate in (text, text + " "):
-        period = (candidate + candidate).find(candidate, 1)
-        if 0 < period <= 256 and period * 64 <= len(candidate):
-            return True
-    return False
-
-def check_size(rows, text_bytes, *, complete=False):
-    oversized = len(rows) > MAX_ROWS or text_bytes > MAX_TEXT_BYTES
-    if (oversized or complete) and text_bytes > 12000 and repeated_phrase(rows):
-        raise ResultViolation("repetition_suspected")
-    if not oversized:
-        return
-    raise ResultViolation("rows_limit" if len(rows) > MAX_ROWS else "text_limit")
+def finite_or_none(value):
+    # JSON (allow_nan=False) cannot carry NaN/inf; the local policy judges null.
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
 '''
 exec(RESULT_CONTRACT)
 
@@ -310,7 +274,7 @@ def _sorigul_worker(params):
                 "input_sha256": params["sha256"], "complete": True,
                 "error_code": None, "device": None, "compute_type": None,
                 "gpu_error": None, "silence": False, "payload": None, "duration_seconds": None,
-                "diagnostic": None, "timestamp_corrections": []}
+                "diagnostic": None}
     previous_logging = logging.root.manager.disable
     try:
         logging.disable(logging.CRITICAL)
@@ -401,35 +365,23 @@ def _sorigul_worker(params):
                         condition_on_previous_text=False,
                     )
                     rows, text_bytes = [], 0
-                    duration = info.duration
-                    check_duration(duration)
+                    duration = finite_or_none(info.duration)
                     envelope["duration_seconds"] = duration
                     stage = "inference"
-                    corrections = []
                     for s in segments:
-                        try:
-                            end = checked_end(s.start, s.end, rows[-1] if rows else None, duration,
-                                              allowance=WHISPER_WINDOW_SECONDS)
-                            if not isinstance(s.text, str) or not s.text.strip():
-                                raise ResultViolation("empty_text")
-                            if end != s.end:
-                                if len(corrections) == MAX_END_CORRECTIONS:
-                                    raise ResultViolation("end_correction_limit")
-                                corrections.append({"segment": len(rows), "start": s.start,
-                                                    "end": s.end, "corrected_end": end})
-                        except ResultViolation as exc:
-                            exc.facts.setdefault("segment", len(rows))
-                            raise
-                        rows.append({"start": s.start, "end": end, "text": s.text})
-                        text_bytes += len(s.text.encode("utf-8"))
-                        check_size(rows, text_bytes)
-                    check_size(rows, text_bytes, complete=True)
+                        text = s.text if isinstance(s.text, str) else str(s.text)
+                        rows.append({"start": finite_or_none(s.start), "end": finite_or_none(s.end), "text": text})
+                        text_bytes += len(text.encode("utf-8"))
+                        # Transport bounds only: a larger envelope cannot be returned.
+                        if len(rows) > MAX_ROWS:
+                            raise ResultViolation("rows_limit", segment=len(rows) - 1)
+                        if text_bytes > MAX_TEXT_BYTES:
+                            raise ResultViolation("text_limit", segment=len(rows) - 1)
                     stage = "result"
                     check_input()  # never publish a result after input mutation
                     envelope["payload"] = {"text": "".join(s["text"] for s in rows),
                                            "language": "ko", "segments": rows}
                     envelope["silence"] = not rows
-                    envelope["timestamp_corrections"] = corrections
                 except ResultViolation as exc:
                     raise Failure("RESULT_INVALID", "result", exc) from None
                 except Failure:
@@ -440,7 +392,6 @@ def _sorigul_worker(params):
     except Failure as exc:
         envelope["error_code"] = str(exc)
         envelope["payload"] = None
-        envelope["timestamp_corrections"] = []
         if isinstance(exc.cause, ResultViolation):
             frame = exc.cause.__traceback__
             while frame.tb_next:
@@ -464,7 +415,7 @@ def _sorigul_worker(params):
         logging.disable(previous_logging)
     raw = json.dumps(envelope, ensure_ascii=False, allow_nan=False).encode("utf-8")
     if len(raw) > MAX_RESULT_BYTES:
-        envelope.update(error_code="RESULT_INVALID", payload=None, silence=False, timestamp_corrections=[], diagnostic={"stage": "result", "condition": "envelope_limit", "line": 0})
+        envelope.update(error_code="RESULT_INVALID", payload=None, silence=False, diagnostic={"stage": "result", "condition": "envelope_limit", "line": 0})
         raw = json.dumps(envelope).encode("utf-8")
     with (output_dir / "result.tmp").open("xb") as result:
         result.write(raw)

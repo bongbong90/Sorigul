@@ -14,6 +14,7 @@ from src.domain.transcription import (
     CancelRequested, EngineError, ErrorCategory, StopRequested, TranscriptionResult,
 )
 from src.services.colab_full_file_pipeline import ColabFullFilePipeline, PipelineError
+from src.services.colab_result_normalizer import CORRECTION_KINDS
 from src.utils.paths import get_app_data_dir
 
 _log_lock = Lock()
@@ -57,7 +58,8 @@ def _write_core_log(level, message):
 # Pipeline diagnostics allowed through as Job events (#290): numbers and fixed
 # enums only, re-serialized here so no remote text can ride along.
 _NUMERIC_EVENTS = {
-    "ColabTimestampCorrection": ({"chunk", "chunk_start", "segment", "start", "end", "corrected_end", "overshoot"}, set()),
+    "ColabTimestampCorrection": ({"chunk", "chunk_start", "total", "segment", "start", "end", "duration",
+                                  "corrected_start", "corrected_end", "overshoot"}, set(CORRECTION_KINDS)),
     "ColabBoundaryCheck": ({"boundary", "prev_chunk", "prev_segment", "prev_end", "next_chunk", "next_start"},
                            {"overlap", "repeated_text"}),
 }
@@ -69,9 +71,12 @@ def _numeric_event(category, message):
         value = json.loads(message)
     except (TypeError, ValueError):
         return None
-    if not isinstance(value, dict) or set(value) != numbers | ({"condition"} if conditions else set()):
+    if not isinstance(value, dict) or set(value) != numbers | {"condition"}:
         return None
-    if conditions and value["condition"] not in conditions:
+    # One fixed enum, or for corrections a comma list of distinct fixed kinds.
+    parts = value["condition"].split(",") if isinstance(value["condition"], str) else [None]
+    if (category == "ColabTimestampCorrection" and (len(set(parts)) != len(parts))) or not all(
+            part in conditions for part in parts) or (category != "ColabTimestampCorrection" and len(parts) != 1):
         return None
     if any(type(value[k]) not in (int, float) or not math.isfinite(value[k]) for k in numbers):
         return None
@@ -103,13 +108,33 @@ PREPARATION_PROGRESS = {
 
 
 class OfficialColabJobEngine:
-    def __init__(self, ownership, cache, *, pipeline_factory=ColabFullFilePipeline):
+    def __init__(self, ownership, cache, *, pipeline_factory=ColabFullFilePipeline, offline_account=None):
         try:
             self._pipeline = pipeline_factory(ownership, cache)
         except Exception:
             raise OfficialColabEngineError("CONFIG_INVALID", "전사 환경 설정을 확인해 주세요.",
                                             category=ErrorCategory.CONFIGURATION) from None
         self._blocked = False
+        # Set only for a launch that created no Runtime (#290): every chunk then
+        # comes from the verified cache or a stored raw GPU response.
+        self._offline_account = offline_account
+
+    def offline_ready(self, source_path):
+        ready = getattr(self._pipeline, "offline_ready", None)
+        try:
+            return bool(self._offline_account) and callable(ready) and ready(
+                source_path, self._offline_account) is True
+        except Exception:
+            return False
+
+    def output_committed(self, source_path):
+        """The caller committed and verified this file's output bundle; only
+        now may the chunk cache and raw responses go."""
+        release = getattr(self._pipeline, "release_cache", None)
+        try:
+            return callable(release) and release(source_path) is True
+        except Exception:
+            return False
 
     @staticmethod
     def _normalize(error, report):
@@ -125,6 +150,10 @@ class OfficialColabJobEngine:
             return OfficialColabEngineError(
                 "CLEANUP_REQUIRED", "원격 작업 정리가 확인되지 않았습니다. 앱이 정리를 자동으로 다시 확인합니다.",
                 cleanup_required=True)
+        if code == "RUNTIME_REQUIRED":
+            return OfficialColabEngineError(
+                "RUNTIME_REQUIRED", "저장된 전사 원본만으로 처리할 수 없게 되어 중단했습니다. 작업을 다시 시작해 주세요.",
+                fatal=False)
         if code in ("PRIOR_EXECUTION_UNRESOLVED", "PRIOR_EXECUTION_STATE_INVALID"):
             return OfficialColabEngineError(
                 "PRIOR_EXECUTION_UNRESOLVED",
@@ -163,9 +192,13 @@ class OfficialColabJobEngine:
                 "text_limit": "전사 텍스트가 처리 가능한 크기를 초과했습니다.",
                 "rows_limit": "전사 구간 수가 한도를 초과했습니다.",
                 "envelope_limit": "전사 결과 파일이 크기 한도를 초과했습니다.",
+                "start_beyond_duration": "전사 구간의 시작 시각이 실제 음성 길이를 크게 벗어났습니다.",
+                "decoded_duration_mismatch": "조각의 실제 음성 길이가 분할 계획과 다릅니다.",
             }
-            return OfficialColabEngineError(code, messages.get(condition, "전사 결과 파일의 검증에 실패했습니다."),
-                                            local_selection_possible=local)
+            message = messages.get(condition, "전사 결과 파일의 검증에 실패했습니다.")
+            if stage in ("normalization", "raw_recovery"):
+                message += " GPU 전사 원본은 보관되어 있습니다."
+            return OfficialColabEngineError(code, message, local_selection_possible=local)
         if "NETWORK_ERROR" in signals:
             return OfficialColabEngineError("NETWORK_ERROR", "전사 연결을 확인해 주세요.",
                                             category=ErrorCategory.NETWORK, local_selection_possible=local)
@@ -235,7 +268,8 @@ class OfficialColabJobEngine:
 
         try:
             token.raise_if_requested()
-            result = self._pipeline.transcribe(source_path, token, event, progress)
+            offline = {"offline_account": self._offline_account} if self._offline_account else {}
+            result = self._pipeline.transcribe(source_path, token, event, progress, **offline)
             report = self._pipeline.last_report
             # Residue limited to temp files on the owned Runtime is removed by
             # close_session (Runtime delete); the ownership store gates the next launch.

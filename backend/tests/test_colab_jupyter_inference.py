@@ -298,8 +298,8 @@ def test_single_chunk_real_worker_fake_models(setup, cuda, load_fail, device, gp
     adapter = setup.adapter()
     report = adapter.run(0)
     assert report.status == "OK" and report.error_code is None
-    assert report.result.text == "가상 전사 내용" and report.result.language == "ko"
-    assert report.result.segments[0].start == 0.2  # no original-audio offset
+    assert report.raw["payload"]["text"] == "가상 전사 내용" and report.raw["payload"]["language"] == "ko"
+    assert report.raw["payload"]["segments"][0]["start"] == 0.2  # no original-audio offset
     assert report.execute_reply_received and report.iopub_idle_received
     assert report.device == device and report.gpu_error is gpu_error
     assert report.compute_type == ("float16" if device == "cuda" else "int8")
@@ -322,8 +322,8 @@ def test_idle_before_reply_and_silence(setup):
     setup.server.ws.order = ["idle", "reply"]
     setup.ml.rows = []
     report = setup.adapter().run(0)
-    assert report.status == "OK" and report.silence
-    assert report.result.text == "" and report.result.segments == []
+    assert report.status == "OK" and report.silence and report.raw["silence"] is True
+    assert report.raw["payload"] == {"text": "", "language": "ko", "segments": []}
 
 
 @pytest.mark.parametrize("ownership,status", [
@@ -440,7 +440,8 @@ def test_cancel_cleans_only_own_kernel_and_never_resends(setup, when):
     assert not report.local_fallback_possible
 
 
-@pytest.mark.parametrize("fault", ["json", "duplicate", "missing", "timestamp", "nan", "bool-time",
+# A negative start is a valid raw number now; the local time policy handles it.
+@pytest.mark.parametrize("fault", ["json", "duplicate", "missing", "nan", "bool-time",
                                    "empty", "incomplete", "path", "oversized", "language"])
 def test_invalid_results_are_never_completed(setup, fault):
     def mutate(raw):
@@ -453,8 +454,8 @@ def test_invalid_results_are_never_completed(setup, fault):
         value = json.loads(raw)
         if fault == "missing":
             del value["payload"]["segments"]
-        elif fault in ("timestamp", "nan", "bool-time"):
-            value["payload"]["segments"][0]["start"] = {"timestamp": -1, "nan": float("nan"), "bool-time": True}[fault]
+        elif fault in ("nan", "bool-time"):
+            value["payload"]["segments"][0]["start"] = {"nan": float("nan"), "bool-time": True}[fault]
         elif fault == "empty":
             value["payload"].update(text="", segments=[])
         elif fault == "incomplete":
@@ -501,7 +502,7 @@ def test_no_tokens_or_transcript_in_logs_or_report_repr(setup, caplog, capsys, f
     caplog.set_level(logging.DEBUG)
     setup.ml.decode_fail = failure
     report = setup.adapter().run(0)
-    assert (report.result is None) is failure
+    assert (report.raw is None) is failure
     captured = capsys.readouterr()
     for value in (repr(report), caplog.text, captured.out, captured.err):
         assert TOKEN not in value and URL not in value and "가상 전사 내용" not in value
@@ -629,8 +630,13 @@ def test_execution_timeout_must_be_bounded_and_finite(setup, value):
 
 
 def test_result_reuses_existing_merge_contract(setup):
+    from src.domain.transcription import TranscriptionResult
     from src.engines.colab import AudioChunk, DirectColabEngine, CHUNK_SECONDS
-    result = setup.adapter().run(0).result
+    from src.services.colab_result_normalizer import normalize_rows
+    raw = setup.adapter().run(0).raw
+    rows, _ = normalize_rows(raw["payload"]["segments"], raw["duration_seconds"])
+    result = TranscriptionResult.from_engine_payload({"text": raw["payload"]["text"], "language": "ko",
+                                                      "segments": rows})
     assert CHUNK_SECONDS == 300
     chunk = AudioChunk(index=0, path=Path(remote(0)), start_seconds=300, duration_seconds=2)
     merged = DirectColabEngine._merge([chunk], {0: result})
@@ -701,109 +707,54 @@ def test_never_ready_runtime_fails_clean_without_any_kernel_post(setup):
     assert ("POST", "/api/kernels") not in setup.server.calls
     assert not report.cleanup.cleanup_required
 
-@pytest.mark.parametrize("end,condition", [(300.12, None), (315, None), (330.04, None),
-                                           (330.05, "end_beyond_duration"),
-                                           (298, "timestamp_reversed"), (299, "interval_invalid")])
-def test_decoded_duration_contract(setup, end, condition):
+@pytest.mark.parametrize("start,end", [(299.0, 300.12), (299.0, 315.0), (299.0, 345.0),
+                                       (300.5, 301.0), (5.0, 4.0), (-0.3, 1.0)])
+def test_client_returns_raw_decoder_times_unchanged(setup, start, end):
+    # #290: no time policy on the Runtime or in the client; the pipeline stores
+    # exactly what the decoder produced and normalizes it locally.
     setup.ml.duration = 300.04
-    setup.ml.rows = [SimpleNamespace(start=299, end=end, text="마지막 문장")]
+    setup.ml.rows = [SimpleNamespace(start=start, end=end, text="마지막 문장")]
     report = setup.adapter().run(0)
-    if condition:
-        assert report.error_code is Code.RESULT_INVALID
-        assert report.diagnostic["condition"] == condition and report.diagnostic["line"] > 0
-        assert report.diagnostic["segment"] == 0 and report.timestamp_corrections == ()
-    else:
-        assert report.result.segments[0].end == report.result.metadata["duration_seconds"] == 300.04
-        assert report.result.text == "마지막 문장"
-        assert report.timestamp_corrections == ({"segment": 0, "start": 299, "end": end,
-                                                 "corrected_end": 300.04,
-                                                 "overshoot": round(end - 300.04, 3)},)
+    assert report.status == "OK" and report.error_code is None
+    assert report.raw["duration_seconds"] == 300.04 and report.raw["silence"] is False
+    assert report.raw["payload"] == {"text": "마지막 문장", "language": "ko",
+                                     "segments": [{"start": start, "end": end, "text": "마지막 문장"}]}
+    assert report.result is None
 
 
-def test_last_window_overshoot_keeps_every_row_and_reports_correction(setup):
-    # #290 chunk 5 shape: speech continues across the 300 s cut and faster-whisper
-    # times the last row past the decoded audio (Local reference: 1799.12-1805.88).
-    setup.ml.duration = 300.0
-    setup.ml.rows = [SimpleNamespace(start=280.4, end=291.0, text="앞 문장"),
-                     SimpleNamespace(start=291.0, end=299.12, text=" 중간 문장"),
-                     SimpleNamespace(start=299.12, end=305.88, text=" 경계 문장")]
-    report = setup.adapter().run(0)
-    assert report.status == "OK"
-    assert report.result.text == "앞 문장 중간 문장 경계 문장"
-    assert [(s.start, s.end) for s in report.result.segments] == [
-        (280.4, 291.0), (291.0, 299.12), (299.12, 300.0)]
-    assert report.timestamp_corrections == ({"segment": 2, "start": 299.12, "end": 305.88,
-                                             "corrected_end": 300.0, "overshoot": 5.88},)
-
-
-def test_excessive_overshoot_reports_segment_and_amount(setup):
-    setup.ml.duration = 300.0
-    setup.ml.rows = [SimpleNamespace(start=10.0, end=12.0, text="정상"),
-                     SimpleNamespace(start=299.5, end=345.25, text="비정상")]
-    report = setup.adapter().run(0)
-    assert report.error_code is Code.RESULT_INVALID
-    assert {k: report.diagnostic[k] for k in ("stage", "condition", "segment", "start", "end",
-                                               "duration", "overshoot")} == {
-        "stage": "result", "condition": "end_beyond_duration", "segment": 1,
-        "start": 299.5, "end": 345.25, "duration": 300.0, "overshoot": 45.25}
-
-
-@pytest.mark.parametrize("start,end,condition", [(300.0, 301.0, "start_beyond_duration"),
-                                                 (float("nan"), 2.0, "timestamp_invalid"),
-                                                 (1.0, float("inf"), "timestamp_invalid")])
-def test_start_outside_audio_and_corrupt_numbers_still_fail(setup, start, end, condition):
-    setup.ml.duration = 300.0
+@pytest.mark.parametrize("start,end", [(float("nan"), 2.0), (1.0, float("inf"))])
+def test_non_finite_decoder_times_arrive_as_null(setup, start, end):
     setup.ml.rows = [SimpleNamespace(start=start, end=end, text="문장")]
     report = setup.adapter().run(0)
-    assert report.error_code is Code.RESULT_INVALID
-    assert report.diagnostic["condition"] == condition
-    assert all(math.isfinite(v) for v in report.diagnostic.values() if isinstance(v, float))
-
-
-def test_correction_count_is_bounded(setup):
-    setup.ml.duration = 300.0
-    setup.ml.rows = [SimpleNamespace(start=299.0 + i * 0.01, end=301.0 + i * 0.01, text=f"문장{i}")
-                     for i in range(33)]
-    report = setup.adapter().run(0)
-    assert report.error_code is Code.RESULT_INVALID
-    assert report.diagnostic["condition"] == "end_correction_limit"
-    assert report.diagnostic["segment"] == 32
+    assert report.status == "OK"
+    row = report.raw["payload"]["segments"][0]
+    assert (row["start"] is None) is (start != start) and (row["end"] is None) is (end == float("inf"))
 
 
 @pytest.mark.parametrize("tamper", [
-    lambda c: c[0].update(end=400.0),
-    lambda c: c[0].update(corrected_end=299.0),
-    lambda c: c[0].update(segment=0),
-    lambda c: c.append(dict(c[0])),
-    lambda c: c.clear(),
-    lambda c: c[0].update(extra=1),
+    lambda v: v["payload"]["segments"][0].update(end="1.0"),
+    lambda v: v["payload"]["segments"][0].update(extra=1),
+    lambda v: v["payload"].update(text="다른 내용"),
+    lambda v: v.update(timestamp_corrections=[]),
+    lambda v: v.update(duration_seconds=None),
 ])
-def test_reported_correction_must_match_payload(setup, tamper):
-    setup.ml.duration = 300.0
-    setup.ml.rows = [SimpleNamespace(start=1.0, end=2.0, text="앞"),
-                     SimpleNamespace(start=299.0, end=303.0, text="끝")]
+def test_raw_payload_schema_and_integrity_checked(setup, tamper):
     def mutate(raw):
         value = json.loads(raw)
-        tamper(value["timestamp_corrections"])
-        if not value["timestamp_corrections"]:
-            value["payload"]["segments"][1]["end"] = 303.0  # hide the change entirely
+        tamper(value)
         return json.dumps(value).encode()
     setup.server.mutate = mutate
     report = setup.adapter().run(0)
-    assert report.error_code is Code.RESULT_INVALID
+    assert report.error_code is Code.RESULT_INVALID and report.raw is None
     assert report.diagnostic["stage"] == "download_validation"
 
 
-def test_download_validates_against_short_actual_audio(setup):
-    def mutate(raw):
-        value = json.loads(raw)
-        value["payload"]["segments"][0]["end"] = 5.0
-        return json.dumps(value).encode()
-    setup.server.mutate = mutate
+def test_transport_row_bound_reports_segment(setup):
+    from src.services.colab_inference_worker import MAX_ROWS
+    setup.ml.rows = [SimpleNamespace(start=i * 0.01, end=i * 0.01 + 0.01, text="가") for i in range(MAX_ROWS + 1)]
     report = setup.adapter().run(0)
     assert report.error_code is Code.RESULT_INVALID
-    assert report.diagnostic["stage"] == "download_validation"
-    assert report.diagnostic["condition"] == "end_beyond_duration"
+    assert report.diagnostic["condition"] == "rows_limit" and report.diagnostic["segment"] == MAX_ROWS
 
 
 @pytest.mark.parametrize("fault,expected_gets,expected_code", [
@@ -828,12 +779,11 @@ def test_only_same_result_get_retried(setup, fault, expected_gets, expected_code
 
 
 @pytest.mark.parametrize("repeated", [False, True])
-def test_long_text_preserved_or_repetition_reported(setup, repeated):
+def test_long_text_reaches_the_pipeline_raw(setup, repeated):
+    # Repetition is a content verdict of the local policy (pipeline tests); the
+    # client returns any text within the transport bounds unchanged.
     text = "단어 반복 " * 4000 if repeated else " ".join(f"강의{i}" for i in range(5000))
     setup.ml.rows[0].text = text
     report = setup.adapter().run(0)
-    if repeated:
-        assert report.error_code is Code.RESULT_INVALID
-        assert report.diagnostic["condition"] == "repetition_suspected"
-    else:
-        assert report.result.text == report.result.segments[0].text == text
+    assert report.status == "OK"
+    assert report.raw["payload"]["text"] == report.raw["payload"]["segments"][0]["text"] == text

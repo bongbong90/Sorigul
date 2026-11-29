@@ -198,15 +198,22 @@ def gpu_wait_message(elapsed_seconds):
 
 
 class LaunchedOfficialColabEngine:
-    """The existing engine plus one owned Runtime that this launch created."""
+    """The existing engine plus one owned Runtime that this launch created, or
+    (runtime_created=False) no Runtime at all: every file of the Job is then
+    served from the verified chunk cache and stored raw GPU responses (#290)."""
 
-    def __init__(self, engine, ownership):
+    def __init__(self, engine, ownership, *, runtime_created=True):
         self._engine = engine
         self._ownership = ownership
         self._closed = None
+        self.runtime_created = runtime_created
 
     def transcribe(self, source_path, token, event_callback, progress_callback):
         return self._engine.transcribe(source_path, token, event_callback, progress_callback)
+
+    def output_committed(self, source_path):
+        committed = getattr(self._engine, "output_committed", None)
+        return callable(committed) and committed(source_path)
 
     def close_session(self):
         """Delete only this launch's owned Runtime. True only when confirmed."""
@@ -214,8 +221,11 @@ class LaunchedOfficialColabEngine:
             return self._closed
         clean = False
         try:
-            result = self._ownership.cleanup()
-            clean = result.state is OwnershipState.CLEANED and not result.cleanup_required
+            if not self.runtime_created:
+                clean = True  # nothing was created, nothing to delete
+            else:
+                result = self._ownership.cleanup()
+                clean = result.state is OwnershipState.CLEANED and not result.cleanup_required
         except Exception:
             clean = False
         finally:
@@ -303,7 +313,24 @@ class OfficialColabLauncher:
         except Exception:
             pass
 
-    def launch(self, *, wait_event=None, abort_requested=None):
+    def _offline_engine(self, ownership, account_binding, sources):
+        """An engine that needs no Runtime, when every pending file can be
+        finished from the verified cache and stored raw responses alone."""
+        if sources is None:
+            return None
+        try:
+            engine = OfficialColabJobEngine(ownership, ColabRecoveryCache(self._cache_root),
+                                            pipeline_factory=self._pipeline_factory,
+                                            offline_account=account_binding)
+            if all(engine.offline_ready(source) for source in sources):
+                return engine
+        except Exception:
+            pass
+        return None
+
+    def launch(self, *, wait_event=None, abort_requested=None, sources=None):
+        """sources: the Job's pending MP3 paths, or None when unknown. When all
+        of them are complete locally, no Runtime is created."""
         if self._authorizer.static_blockers():
             raise _error("LAUNCH_BLOCKED", "실행 조건이 확인되지 않아 공식 Colab 전사를 시작하지 않았습니다.",
                          category=ErrorCategory.CONFIGURATION)
@@ -342,6 +369,9 @@ class OfficialColabLauncher:
             if ownership.client.verified_account_binding() != result.account_binding:
                 raise _error("ACCOUNT_MISMATCH", "연결된 Google 계정이 이전에 확인한 계정과 다릅니다.",
                              category=ErrorCategory.AUTHENTICATION)
+            offline = self._offline_engine(ownership, result.account_binding, sources)
+            if offline is not None:
+                return LaunchedOfficialColabEngine(offline, ownership, runtime_created=False)
             set_hooks = getattr(ownership.client, "set_create_wait_hooks", None)
             if set_hooks is not None:
                 set_hooks(observer=wait_event, abort_requested=abort_requested)

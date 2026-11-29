@@ -83,6 +83,27 @@ class _EngineSession:
         return self._result
 
 
+def _pending_sources(job: JobModel):
+    """MP3 paths the runner will transcribe for this Job, or None if unknown.
+    Mirrors the runner's skip rules (WAITING only; an existing DONE bundle is
+    skipped unless force_retranscribe)."""
+    try:
+        scanned = {item.id: item for item in FileScanner(job.folder).scan()}
+        sources = []
+        for file_id, status in job.files.items():
+            if status != FileStatus.WAITING:
+                continue
+            item = scanned.get(file_id)
+            if item is None:
+                continue  # reported as SOURCE_MISSING by the runner
+            if not job.force_retranscribe and item.completion_status == BundleStatus.DONE:
+                continue
+            sources.append(Path(item.source_path))
+        return sources
+    except Exception:
+        return None
+
+
 class DefaultEngineResolver:
     def local_runtime_status(self) -> dict:
         return self._local.runtime_status()
@@ -145,7 +166,8 @@ class DefaultEngineResolver:
                 shown["at"] = elapsed
                 event("ColabProvisioning:GPU_WAIT", gpu_wait_message(elapsed))
 
-            return self._official_colab_launcher.launch(wait_event=wait_event, abort_requested=abort_requested)
+            return self._official_colab_launcher.launch(wait_event=wait_event, abort_requested=abort_requested,
+                                                        sources=_pending_sources(job))
         return self(job)
 
     def __call__(self, job: JobModel) -> TranscriptionEngine:
@@ -368,6 +390,14 @@ class TranscriptionRunner:
                 # A Stop/Cancel that arrived during/after promotion ends the
                 # Job after this file; it never relabels a committed file.
                 self._set_file_state(job_id, file_id, FileStatus.DONE, item.filename)
+                # Only a committed, verified bundle releases the engine's chunk
+                # cache (official Colab keeps raw GPU responses until now, #290).
+                committed = getattr(engine, "output_committed", None)
+                if callable(committed):
+                    try:
+                        committed(source_path)
+                    except Exception:
+                        pass  # a kept cache is harmless; the bundle is already DONE
                 self._event(job_id, "info", "File", "파일 전사 완료", file_id, item.filename)
                 request_pending = token.is_stop_requested or token.is_cancel_requested
                 if not request_pending:

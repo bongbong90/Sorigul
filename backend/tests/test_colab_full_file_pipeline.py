@@ -282,7 +282,11 @@ def test_full_file_real_mock_flow_single_kernel_merge_and_model_reuse(setup, dur
     assert len(set(ids)) == len(durations)
     assert pipeline.last_report.status == "COMPLETED" and not pipeline.last_report.cleanup.cleanup_required
     assert progress == [i / len(durations) for i in range(len(durations))] + [1.0]
-    assert setup.splitters[0].cleaned and not setup.cache._file_dir(setup.source).exists()
+    # The cache and raw responses outlive the pipeline until the bundle is committed (#290).
+    file_dir = setup.cache._file_dir(setup.source)
+    assert setup.splitters[0].cleaned and (file_dir / "manifest.json").exists()
+    assert sorted(p.name for p in (file_dir / "raw").iterdir()) == [f"{i:05d}.json" for i in range(len(durations))]
+    assert pipeline.release_cache(setup.source) is True and not file_dir.exists()
     assert all(request.method != "DELETE" for request in setup.runtime.calls)
     assert setup.userinfo.calls > len(durations) and pipeline.last_report.runtime_borrowed
 
@@ -323,8 +327,9 @@ def test_failed_cache_reused_with_matching_signature_only(setup):
     assert len(setup.ml.decodes) == 2  # chunk 0 once + failed-upload chunk 1 once
 
 
+@pytest.mark.parametrize("raw_kept", [False, True])
 @pytest.mark.parametrize("change", ["source", "fingerprint", "timestamp", "duplicate-key"])
-def test_invalid_failed_cache_not_reused(setup, change):
+def test_invalid_failed_cache_not_reused(setup, change, raw_kept):
     setup.server.upload_failure = 1
     with pytest.raises(PipelineError):
         run(setup)
@@ -344,6 +349,9 @@ def test_invalid_failed_cache_not_reused(setup, change):
     else:
         raw = manifest.read_text(encoding="utf-8")
         manifest.write_text(raw.replace('"completed": {', '"completed": {}, "completed": {'), encoding="utf-8")
+    raw = setup.cache._file_dir(setup.source) / "raw" / "00000.json"
+    if not raw_kept:
+        raw.unlink()
     setup.server.upload_failure = None
     setup.server.ws.namespace = {}
     second = setup.pipeline()
@@ -355,8 +363,13 @@ def test_invalid_failed_cache_not_reused(setup, change):
         assert len(setup.ml.decodes) == 1
         return
     run(setup, second)
-    assert not second.last_report.cache_used
-    assert len(setup.ml.decodes) == 3
+    if raw_kept and change != "source":
+        # The tampered manifest entry is never reused; the separately bound raw
+        # GPU response restores chunk 0 without a decode (#290).
+        assert second.last_report.cache_used and len(setup.ml.decodes) == 2
+    else:
+        assert not second.last_report.cache_used
+        assert len(setup.ml.decodes) == 3
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -893,12 +906,13 @@ def test_one_corrupt_cache_entry_preserves_its_neighbors(setup):
     assert sorted(data["completed"]) == ["0", "1", "2"]
     data["completed"]["1"]["segments"][0]["end"] = 315
     manifest.write_text(json.dumps(data), encoding="utf-8")
+    (setup.cache._file_dir(setup.source) / "raw" / "00001.json").unlink()  # no raw left for chunk 1
     setup.server.upload_failure = None
     setup.server.ws.namespace = {}
     second = setup.pipeline(durations)
     result = run(setup, second)
     assert second.last_report.cache_used and len(setup.ml.decodes) == 5
-    assert len(result.segments) == 4
+    assert len(result.segments) == 4 and result.segments[1].end == 301.2  # re-decoded, not 315
 
 
 def _run_with_events(setup, pipeline):
@@ -908,9 +922,14 @@ def _run_with_events(setup, pipeline):
     return result, events
 
 
+def _corrections(events):
+    return [json.loads(m) for _, category, m in events if category == "ColabTimestampCorrection"]
+
+
 def test_overshoot_inside_lecture_is_normalized_merged_and_reported(setup):
     # #290: chunk 1 speech runs across the 600 s cut; the decoder times it past
-    # the chunk's audio. Text is kept, end normalized, the merge stays ordered.
+    # the chunk's audio. The raw row is stored unchanged; text is kept and the
+    # end normalized locally; the merge stays ordered.
     setup.server.rows_by_index = {
         0: [(0.2, 1.2, "첫 조각")],
         1: [(290.0, 298.5, " 경계 앞"), (298.5, 305.88, " 경계 문장")],
@@ -922,13 +941,13 @@ def test_overshoot_inside_lecture_is_normalized_merged_and_reported(setup):
     assert [(s.start, s.end, s.text) for s in result.segments] == [
         (0.2, 1.2, "첫 조각"), (590.0, 598.5, " 경계 앞"), (598.5, 600.0, " 경계 문장"),
         (600.0, 603.0, " 다음 조각")]
-    corrections = [json.loads(m) for level, category, m in events if category == "ColabTimestampCorrection"]
-    assert corrections == [{"chunk": 1, "chunk_start": 300.0, "segment": 1, "start": 298.5,
-                            "end": 305.88, "corrected_end": 300.0, "overshoot": 5.88}]
+    assert _corrections(events) == [{
+        "chunk": 1, "chunk_start": 300.0, "total": 1, "segment": 1, "condition": "end_past_audio",
+        "start": 298.5, "end": 305.88, "corrected_start": 298.5, "corrected_end": 300.0,
+        "duration": 300.0, "overshoot": 5.88}]
     assert not [e for e in events if e[1] == "ColabBoundaryCheck"]
-    cached = json.loads((setup.cache._file_dir(setup.source) / "manifest.json").read_bytes()
-                        ) if (setup.cache._file_dir(setup.source) / "manifest.json").exists() else None
-    assert cached is None  # completed run clears its recovery cache
+    raw = json.loads((setup.cache._file_dir(setup.source) / "raw" / "00001.json").read_text(encoding="utf-8"))
+    assert raw["payload"]["segments"][1] == {"start": 298.5, "end": 305.88, "text": " 경계 문장"}
 
 
 def test_final_chunk_overshoot_ends_at_lecture_length(setup):
@@ -936,34 +955,116 @@ def test_final_chunk_overshoot_ends_at_lecture_length(setup):
     result, events = _run_with_events(setup, setup.pipeline((300.0, 12.0)))
     assert (result.segments[-1].start, result.segments[-1].end) == (310.5, 312.0)
     assert result.text == "앞" + chr(10) + " 마지막 말"
-    assert [json.loads(m)["overshoot"] for _, c, m in events if c == "ColabTimestampCorrection"] == [2.0]
+    assert [c["overshoot"] for c in _corrections(events)] == [2.0]
 
 
-def test_failed_chunk_resumes_from_its_index_after_normalization(setup):
+def test_policy_failure_keeps_raw_and_later_completes_without_gpu(setup, monkeypatch):
+    # A row past the audio by more than one Whisper window cannot come from the
+    # decoder: the chunk fails, but its raw GPU response is kept. Once the local
+    # policy accepts it, the same file completes with no new decode for it.
+    import src.services.colab_result_normalizer as normalizer
     durations = (300.0, 300.0, 300.0, 12.0)
-    setup.server.rows_by_index = {2: [(299.0, 301.0, "잘못된 시작"), (300.5, 302.0, "범위 밖")]}
+    setup.server.rows_by_index = {2: [(299.0, 345.0, "경계 문장")]}
+    first = setup.pipeline(durations)
     with pytest.raises(PipelineError):
-        run(setup, setup.pipeline(durations))
-    manifest = setup.cache._file_dir(setup.source) / "manifest.json"
-    before = manifest.read_bytes()
-    assert sorted(json.loads(before)["completed"]) == ["0", "1"]
-    setup.server.rows_by_index = {2: [(299.0, 306.0, "경계 문장")]}
+        run(setup, first)
+    assert first.last_report.diagnostic["condition"] == "end_beyond_duration"
+    assert first.last_report.diagnostic["stage"] == "normalization"
+    assert first.last_report.diagnostic["overshoot"] == 45.0
+    file_dir = setup.cache._file_dir(setup.source)
+    assert sorted(json.loads((file_dir / "manifest.json").read_bytes())["completed"]) == ["0", "1"]
+    assert (file_dir / "raw" / "00002.json").exists()
+    decodes = len(setup.ml.decodes)
+    monkeypatch.setattr(normalizer, "WHISPER_WINDOW_SECONDS", 60.0)
     setup.server.ws.namespace = {}
-    decoded_before = len(setup.ml.decodes)
     second = setup.pipeline(durations)
     result, events = _run_with_events(setup, second)
-    assert second.last_report.cache_used and len(setup.ml.decodes) - decoded_before == 2
+    assert len(setup.ml.decodes) - decodes == 1  # only chunk 3; chunk 2 came from its raw response
     assert [s.end for s in result.segments][2] == 900.0
+    assert [c["chunk"] for c in _corrections(events)] == [2]
 
 
-def test_start_beyond_audio_fails_with_segment_facts(setup):
-    setup.server.rows_by_index = {1: [(1.0, 2.0, "앞"), (12.5, 13.0, "범위 밖")]}
+def test_start_far_beyond_audio_fails_with_segment_facts(setup):
+    setup.server.rows_by_index = {1: [(1.0, 2.0, "앞"), (43.5, 44.0, "범위 밖")]}
     pipeline = setup.pipeline((300.0, 12.0))
     with pytest.raises(PipelineError):
         run(setup, pipeline)
     diagnostic = pipeline.last_report.diagnostic
     assert diagnostic["condition"] == "start_beyond_duration" and diagnostic["segment"] == 1
     assert diagnostic["chunk"] == 1 and pipeline.last_report.completed_indices == (0,)
+
+
+@pytest.mark.parametrize("rows,expected,kinds", [
+    ([(5.0, 4.0, "역순")], [(5.0, 5.0)], ["end_before_start"]),
+    ([(-0.3, 1.0, "음수")], [(0.0, 1.0)], ["start_negative"]),
+    ([(1.0, 1.0, "길이 0")], [(1.0, 1.0)], []),
+    ([(11.0, 12.5, "끝"), (12.4, 12.6, " 넘침")], [(11.0, 12.0), (12.0, 12.0)],
+     ["end_past_audio", "start_past_audio,end_past_audio"]),
+    ([(3.0, 5.0, "앞"), (2.0, 4.0, " 뒤")], [(3.0, 5.0), (3.0, 5.0)],
+     ["start_before_previous,end_before_previous"]),
+])
+def test_time_policy_keeps_every_phrase_in_order(setup, rows, expected, kinds):
+    setup.server.rows_by_index = {0: rows}
+    result, events = _run_with_events(setup, setup.pipeline((12.0,)))
+    assert [s.text for s in result.segments] == [t for _, _, t in rows]
+    assert [(s.start, s.end) for s in result.segments] == expected
+    assert [c["condition"] for c in _corrections(events)] == kinds
+
+
+def test_stored_raw_lets_a_new_pipeline_finish_offline(setup):
+    durations = (300.0, 12.0)
+    first = setup.pipeline(durations)
+    run(setup, first)  # completed; cache kept until the bundle commit
+    second = setup.pipeline(durations)
+    binding = first.ownership.client.verified_account_binding()
+    assert second.offline_ready(setup.source, binding) is True
+    assert second.offline_ready(setup.source, "0" * 64) is False  # another account
+    decodes, calls = len(setup.ml.decodes), len(setup.server.calls)
+    result = second.transcribe(setup.source, CancellationToken(), lambda *a: None, lambda _: None,
+                               offline_account=binding)
+    assert len(setup.ml.decodes) == decodes and len(setup.server.calls) == calls
+    assert result.text.startswith("한국어 조각 0") and second.last_report.status == "COMPLETED"
+    # Raw responses alone (manifest gone) still finish offline.
+    (setup.cache._file_dir(setup.source) / "manifest.json").unlink()
+    third = setup.pipeline(durations)
+    assert third.offline_ready(setup.source, binding) is True
+    third.transcribe(setup.source, CancellationToken(), lambda *a: None, lambda _: None, offline_account=binding)
+    assert len(setup.ml.decodes) == decodes
+
+
+@pytest.mark.parametrize("tamper", ["index", "input", "signature", "payload"])
+def test_raw_response_bound_to_chunk_input_and_signature(setup, tamper):
+    durations = (300.0, 12.0)
+    first = setup.pipeline(durations)
+    run(setup, first)
+    file_dir = setup.cache._file_dir(setup.source)
+    (file_dir / "manifest.json").unlink()
+    path = file_dir / "raw" / "00001.json"
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if tamper == "index":
+        value["index"] = 0
+    elif tamper == "input":
+        value["input_sha256"] = "0" * 64
+    elif tamper == "signature":
+        value["fingerprint"]["engine_signature"] = "official-jupyter-v1:" + "0" * 64
+    else:
+        value["payload"]["text"] = "다른 내용"
+    path.write_text(json.dumps(value), encoding="utf-8")
+    binding = first.ownership.client.verified_account_binding()
+    assert setup.pipeline(durations).offline_ready(setup.source, binding) is False
+    setup.server.ws.namespace = {}
+    decodes = len(setup.ml.decodes)
+    run(setup, setup.pipeline(durations))
+    assert len(setup.ml.decodes) - decodes == 1  # only the tampered chunk is decoded again
+
+
+def test_release_cache_only_after_completed_run(setup):
+    setup.server.upload_failure = 1
+    pipeline = setup.pipeline()
+    with pytest.raises(PipelineError):
+        run(setup, pipeline)
+    assert pipeline.release_cache(setup.source) is False
+    assert (setup.cache._file_dir(setup.source) / "raw" / "00000.json").exists()
 
 
 def test_boundary_findings_flag_overlap_and_repeated_text_without_editing():
@@ -982,3 +1083,13 @@ def test_boundary_findings_flag_overlap_and_repeated_text_without_editing():
     completed[1] = result([(0.0, 300.3, "앞"), ])
     assert [f["condition"] for f in boundary_findings(chunks, completed)] == ["overlap"]
     assert completed[1].segments[0].end == 300.3  # audit never edits rows
+
+
+def test_repetition_loop_fails_as_content_but_keeps_raw(setup):
+    setup.server.rows_by_index = {1: [(0.0, 11.0, "단어 반복 " * 4000)]}
+    pipeline = setup.pipeline((300.0, 12.0))
+    with pytest.raises(PipelineError):
+        run(setup, pipeline)
+    assert pipeline.last_report.diagnostic["condition"] == "repetition_suspected"
+    assert (setup.cache._file_dir(setup.source) / "raw" / "00001.json").exists()
+    assert pipeline.release_cache(setup.source) is False

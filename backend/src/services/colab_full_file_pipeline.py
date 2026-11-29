@@ -21,9 +21,10 @@ from src.domain.transcription import (
     SILENCE_MARKER, TranscriptionResult, validate_silence_marker,
 )
 from src.engines.colab import CHUNK_SECONDS, ColabRecoveryCache, DirectColabEngine, FFmpegAudioSplitter
-from src.services.colab_inference_worker import (
-    MAX_RESULT_BYTES, MODEL_REVISION, PACKAGES, TIMESTAMP_SLACK,
-    ResultViolation, check_duration, check_size, checked_end,
+from src.services.colab_inference_worker import MAX_RESULT_BYTES, MODEL_REVISION, PACKAGES
+from src.services.colab_result_normalizer import (
+    TIMESTAMP_SLACK, ResultViolation, check_duration, check_normalized, check_raw_payload, check_size,
+    normalize_rows,
 )
 from src.services.colab_jupyter_client import _connect_ws, _http_request
 from src.services.colab_jupyter_files import (
@@ -207,9 +208,14 @@ class ColabFullFilePipeline:
 
     @staticmethod
     def _check_prior(path):
+        if ColabFullFilePipeline._prior_status(path) in {"ACTIVE", "STATE_UNCERTAIN", "CLEANUP_REQUIRED"}:
+            raise PipelineError("PRIOR_EXECUTION_UNRESOLVED", "REMOTE_STATE_UNCERTAIN")
+
+    @staticmethod
+    def _prior_status(path):
         _no_links(path, must_exist=False)
         if not path.exists():
-            return
+            return None
         try:
             with path.open("rb") as handle:
                 raw = handle.read(2049)
@@ -225,8 +231,158 @@ class ColabFullFilePipeline:
                 raise ValueError
         except (ValueError, TypeError):
             raise PipelineError("PRIOR_EXECUTION_STATE_INVALID", "REMOTE_STATE_UNCERTAIN") from None
-        if value["status"] in {"ACTIVE", "STATE_UNCERTAIN", "CLEANUP_REQUIRED"}:
-            raise PipelineError("PRIOR_EXECUTION_UNRESOLVED", "REMOTE_STATE_UNCERTAIN")
+        return value["status"]
+
+    @staticmethod
+    def _signature(source_sha256, proof, account):
+        return "official-jupyter-v1:" + hashlib.sha256(json.dumps({
+            "source_sha256": source_sha256, "chunks": proof, "packages": PACKAGES,
+            "revision": MODEL_REVISION, "account": account,
+            "decoding": ["ko", "transcribe", 0, 5, 5, 1.0, False],
+        }, sort_keys=True).encode()).hexdigest()
+
+    def _lock_paths(self, source):
+        identity = hashlib.sha256(str(source).casefold().encode("utf-8")).hexdigest()
+        directory = self.cache.root / ".pipeline-locks" / identity
+        return directory, directory / "attempt.json"
+
+    # --- raw responses (#290) ------------------------------------------------
+    # The client-verified worker response is stored before any policy runs, so
+    # a later policy or output failure never costs the GPU decode. Bound to the
+    # source fingerprint + engine signature, the chunk index and its input hash.
+    RAW_KEYS = {"version", "fingerprint", "index", "input_sha256", "chunk_start", "planned_duration",
+                "duration_seconds", "silence", "payload"}
+    RAW_BYTES = MAX_RESULT_BYTES + 64 * 1024
+
+    def _raw_path(self, source, index):
+        return self.cache._file_dir(source) / "raw" / f"{index:05d}.json"
+
+    def _save_raw(self, source, signature, chunk, proof_entry, raw):
+        import os
+        file_dir = self.cache._file_dir(source)
+        _no_links(file_dir, must_exist=False)
+        directory = file_dir / "raw"
+        directory.mkdir(parents=True, exist_ok=True)
+        _no_links(directory)
+        record = {"version": 1, "fingerprint": self.cache.source_fingerprint(source, signature),
+                  "index": chunk.index, "input_sha256": proof_entry[3], "chunk_start": chunk.start_seconds,
+                  "planned_duration": chunk.duration_seconds, "duration_seconds": raw["duration_seconds"],
+                  "silence": raw["silence"], "payload": raw["payload"]}
+        path = self._raw_path(source, chunk.index)
+        temporary = directory / ("." + uuid.uuid4().hex + ".tmp")
+        try:
+            with temporary.open("x", encoding="utf-8") as handle:
+                json.dump(record, handle, ensure_ascii=False, allow_nan=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _load_raw(self, source, signature, chunk, proof_entry):
+        """A stored raw response for exactly this chunk, or None. Never deletes."""
+        path = self._raw_path(source, chunk.index)
+        try:
+            _no_links(path, must_exist=False)
+            if not path.exists():
+                return None
+            with path.open("rb") as handle:
+                data = handle.read(self.RAW_BYTES + 1)
+            if len(data) > self.RAW_BYTES:
+                return None
+            value = _loads(data.decode("utf-8"))
+            if (not isinstance(value, dict) or set(value) != self.RAW_KEYS or value["version"] != 1
+                    or value["fingerprint"] != self.cache.source_fingerprint(source, signature)
+                    or value["index"] != chunk.index or value["input_sha256"] != proof_entry[3]
+                    or value["chunk_start"] != chunk.start_seconds
+                    or value["planned_duration"] != chunk.duration_seconds
+                    or type(value["silence"]) is not bool):
+                return None
+            check_duration(value["duration_seconds"])
+            check_raw_payload(value["payload"])
+            if value["payload"]["language"] != "ko" or value["silence"] != (not value["payload"]["segments"]):
+                return None
+            return {k: value[k] for k in ("duration_seconds", "silence", "payload")}
+        except (OSError, ValueError, TypeError, KeyError, UnicodeDecodeError, PipelineError):
+            return None
+
+    MAX_CORRECTION_EVENTS = 32  # per chunk; a logging bound, never a failure
+
+    def _accept_raw(self, raw, chunk, proof_entry, event_callback):
+        """Raw response -> validated chunk result, via the single local policy."""
+        duration, payload = raw["duration_seconds"], raw["payload"]
+        check_duration(duration)
+        rows, corrections = normalize_rows(payload["segments"], duration)
+        for item in corrections[:self.MAX_CORRECTION_EVENTS]:
+            event_callback("warning", "ColabTimestampCorrection", json.dumps({
+                "chunk": chunk.index, "chunk_start": chunk.start_seconds, "total": len(corrections),
+                "condition": ",".join(item["kinds"]),
+                **{k: item[k] for k in ("segment", "start", "end", "corrected_start", "corrected_end", "duration", "overshoot")},
+            }, sort_keys=True))
+        if not rows and not raw["silence"]:
+            raise ResultViolation("empty_text")
+        text = "".join(row["text"] for row in rows)
+        check_size(rows, len(text.encode("utf-8")), complete=True)
+        result = TranscriptionResult.from_engine_payload({"text": text, "language": payload["language"],
+                                                          "segments": rows})
+        result.metadata["duration_seconds"] = duration
+        if raw["silence"]:
+            result._set_verified_silence(dict(
+                version=1, scope="chunk", engine="official_colab", model_revision=MODEL_REVISION,
+                status="verified", duration_seconds=duration, index=chunk.index, input_sha256=proof_entry[3]))
+        return self._validate_result(result, chunk)
+
+    def release_cache(self, source_path):
+        """Drop this file's chunk cache and raw responses. Only for the caller
+        that has committed and verified the output bundle of a COMPLETED run."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            source = Path(source_path).resolve(strict=True)
+            if self._prior_status(self._lock_paths(source)[1]) != "COMPLETED":
+                return False
+            self.cache.clear(source)
+            return not self.cache._file_dir(source).exists()
+        except Exception:
+            return False
+        finally:
+            self._lock.release()
+
+    def offline_ready(self, source_path, account_binding):
+        """Read-only: True when every chunk is in the verified cache or has a
+        stored raw response, so this file needs no Runtime. Never mutates."""
+        if not isinstance(account_binding, str) or not account_binding:
+            return False
+        if not self._lock.acquire(blocking=False):
+            return False
+        split = False
+        try:
+            source = Path(source_path).resolve(strict=True)
+            if not source.is_file() or source.suffix.lower() != ".mp3" or source.stat().st_size <= 0:
+                return False
+            if self._prior_status(self._lock_paths(source)[1]) in {"ACTIVE", "STATE_UNCERTAIN", "CLEANUP_REQUIRED"}:
+                return False
+            file_dir = self.cache._file_dir(source)
+            if not (file_dir / "manifest.json").exists() and not (file_dir / "raw").exists():
+                return False
+            fingerprint = _sha256(source)
+            split = True
+            chunks = self.splitter.split(source, CHUNK_SECONDS, CancellationToken())
+            proof = self._plan(chunks, source)
+            signature = self._signature(fingerprint, proof, account_binding)
+            completed = self._load_cache(source, signature, chunks, proof)
+            return all(chunk.index in completed
+                       or self._load_raw(source, signature, chunk, proof[chunk.index]) is not None
+                       for chunk in chunks)
+        except Exception:
+            return False
+        finally:
+            try:
+                if split:
+                    self.splitter.cleanup()
+            except Exception:
+                pass
+            self._lock.release()
 
     @staticmethod
     def _plan(chunks, source):
@@ -272,7 +428,7 @@ class ColabFullFilePipeline:
                     raise ResultViolation("interval_invalid")
                 end = segment.end
             else:
-                end = checked_end(segment.start, segment.end, rows[-1] if rows else None, duration)
+                end = check_normalized(segment.start, segment.end, rows[-1] if rows else None, duration)
             rows.append({"start": segment.start, "end": end, "text": segment.text})
         check_size(rows, len(result.text.encode("utf-8")), complete=not cached)
         validated = TranscriptionResult.from_engine_payload({"text": result.text, "language": "ko", "segments": rows})
@@ -370,7 +526,9 @@ class ColabFullFilePipeline:
         return "COLAB_UNAVAILABLE"
 
     def transcribe(self, source_path, cancellation_token: CancellationToken,
-                   event_callback, progress_callback) -> TranscriptionResult:
+                   event_callback, progress_callback, *, offline_account=None) -> TranscriptionResult:
+        """offline_account: the preflight-verified account binding of a launch
+        that created no Runtime; then only the cache and raw responses are used."""
         if not self._lock.acquire(blocking=False):
             raise PipelineError("FILE_EXECUTION_BUSY")
         token = cancellation_token
@@ -390,37 +548,51 @@ class ColabFullFilePipeline:
             source = Path(source_path).resolve(strict=True)
             if not source.is_file() or source.suffix.lower() != ".mp3" or source.stat().st_size <= 0:
                 raise PipelineError("SOURCE_INVALID", "INPUT_INVALID")
-            identity = hashlib.sha256(str(source).casefold().encode("utf-8")).hexdigest()
-            lease = OwnershipStore(self.cache.root / ".pipeline-locks" / identity).transaction()
+            lock_dir, checkpoint_path = self._lock_paths(source)
+            lease = OwnershipStore(lock_dir).transaction()
             try:
                 lease.__enter__()
                 lease_held = True
             except RuntimeClientError:
                 raise PipelineError("FILE_EXECUTION_BUSY", "FILE_EXECUTION_BUSY") from None
-            checkpoint = self.cache.root / ".pipeline-locks" / identity / "attempt.json"
+            checkpoint = checkpoint_path
             self._check_prior(checkpoint)
             self._checkpoint(checkpoint, execution_id, "ACTIVE")
             checkpoint_started = True
             fingerprint = (_sha256(source), source.stat().st_size, source.stat().st_mtime_ns)
-            bound = _BoundRuntime(self.ownership)
-            runtime = bound.get_owned_runtime()
-            self.ownership.client.get_subscription()  # FREE is not proof of zero paid-CU usage
+            if offline_account is None:
+                bound = _BoundRuntime(self.ownership)
+                runtime = bound.get_owned_runtime()
+                self.ownership.client.get_subscription()  # FREE is not proof of zero paid-CU usage
+                account = bound.identity[2]
+            else:
+                bound = runtime = None
+                account = offline_account
             token.raise_if_requested()
             chunks = self.splitter.split(source, CHUNK_SECONDS, token)
             token.raise_if_requested()
             proof = self._plan(chunks, source)
-            signature = "official-jupyter-v1:" + hashlib.sha256(json.dumps({
-                "source_sha256": fingerprint[0], "chunks": proof, "packages": PACKAGES,
-                "revision": MODEL_REVISION, "account": bound.identity[2],
-                "decoding": ["ko", "transcribe", 0, 5, 5, 1.0, False],
-            }, sort_keys=True).encode()).hexdigest()
+            signature = self._signature(fingerprint[0], proof, account)
             if (_sha256(source), source.stat().st_size, source.stat().st_mtime_ns) != fingerprint:
                 clear_cache = True
                 raise PipelineError("SOURCE_CHANGED", "INPUT_INVALID")
             stage = "cache_load"
             completed = self._load_cache(source, signature, chunks, proof)
+            stage = "raw_recovery"
+            for chunk in chunks:
+                if chunk.index in completed:
+                    continue
+                raw = self._load_raw(source, signature, chunk, proof[chunk.index])
+                if raw is not None:
+                    # A stored GPU result: normalized locally, no Runtime work.
+                    chunk_index = chunk.index
+                    completed[chunk.index] = self._accept_raw(raw, chunk, proof[chunk.index], event_callback)
+                    self.cache.save(source, signature, completed)
+            chunk_index = None
             used_cache = bool(completed)
             progress_callback(len(completed) / len(chunks) if len(completed) < len(chunks) else 0.0)
+            if len(completed) != len(chunks) and offline_account is not None:
+                raise PipelineError("RUNTIME_REQUIRED", "RUNTIME_REQUIRED")
             if len(completed) != len(chunks):
                 stage = "preparation"
                 transfer = self._transfer_factory(
@@ -489,15 +661,12 @@ class ColabFullFilePipeline:
                 # cleanup: a slow or failed remote DELETE never costs a validated
                 # transcript (live run 9: dir/kernel DELETEs timed out, then had
                 # in fact completed).
-                stage = "chunk_validation"
-                completed[chunk.index] = self._validate_result(report.result, chunk)
+                stage = "raw_save"
+                self._save_raw(source, signature, chunk, proof[chunk.index], report.raw)
+                stage = "normalization"
+                completed[chunk.index] = self._accept_raw(report.raw, chunk, proof[chunk.index], event_callback)
                 stage = "cache_save"
                 self.cache.save(source, signature, completed)
-                for item in report.timestamp_corrections:
-                    # Numbers only; the worker normalized this end and the client
-                    # matched it against the payload row (#290).
-                    event_callback("warning", "ColabTimestampCorrection", json.dumps({
-                        "chunk": chunk.index, "chunk_start": chunk.start_seconds, **item}, sort_keys=True))
                 unclean = not report.cleanup.files_deleted or not report.cleanup.kernel_retained
                 if unclean and len(completed) < len(chunks):
                     # The next chunk needs this kernel and output dir.
@@ -517,7 +686,9 @@ class ColabFullFilePipeline:
                 event_callback("warning", "ColabBoundaryCheck", json.dumps(finding, sort_keys=True))
             result = DirectColabEngine._merge(chunks, completed)
             result.metadata["colab_recovery_cache_used"] = used_cache
-            state, clear_cache = "COMPLETED", True
+            # The cache and raw responses stay until the caller has committed the
+            # output bundle (release_cache); a failed write never costs the decode.
+            state = "COMPLETED"
             signals.add("COLAB_AVAILABLE")
         except (StopRequested, CancelRequested) as exc:
             error, clear_cache = exc, True
