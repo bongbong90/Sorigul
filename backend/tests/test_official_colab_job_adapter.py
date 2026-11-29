@@ -537,3 +537,39 @@ def test_bad_middle_file_is_nonfatal_even_after_cpu_path_in_previous_file(env):
     assert finished.files[second.stem] is FileStatus.FAILED
     assert finished.files[third.stem] is FileStatus.DONE
     assert finished.batch_completed
+
+
+def test_overshooting_boundary_row_completes_job_with_numeric_diagnostics(env, monkeypatch):
+    # #290: the decoder's last row ends 4.5 s past chunk 0's audio. The Job still
+    # writes TXT/JSON/SRT with every phrase; the correction is a numeric event + log.
+    from src.engines import official_colab
+    monkeypatch.setattr(official_colab, "get_app_data_dir", lambda: env.root / "app-data")
+    env.resolver()
+    env.mock.server.rows_by_index = {0: [(0.2, 1.2, "한국어 조각 0"), (299.0, 304.5, " 경계 문장")],
+                                     1: [(0.0, 2.0, " 다음 조각")]}
+    finished = execute(env, create(env))
+    assert finished.status is FileStatus.DONE
+    paths = BundlePaths.final_for(env.source)
+    payload = json.loads(paths.json.read_text(encoding="utf-8"))
+    assert [(s["start"], s["end"], s["text"]) for s in payload["segments"]] == [
+        (0.2, 1.2, "한국어 조각 0"), (299.0, 300.0, " 경계 문장"), (300.0, 302.0, " 다음 조각")]
+    assert "경계 문장" in paths.txt.read_text(encoding="utf-8")
+    assert "00:05:00,000" in paths.srt.read_text(encoding="utf-8")
+    correction, = [json.loads(e.message) for e in finished.events if e.category == "ColabTimestampCorrection"]
+    assert correction == {"chunk": 0, "chunk_start": 0.0, "segment": 1, "start": 299.0, "end": 304.5,
+                          "corrected_end": 300.0, "overshoot": 4.5}
+    log = (env.root / "app-data" / "logs" / "core.log").read_text(encoding="utf-8")
+    assert "ColabTimestampCorrection" in log and "경계" not in log
+
+
+@pytest.mark.parametrize("message", [
+    "not json", json.dumps({"chunk": 0}),
+    json.dumps({"chunk": 0, "chunk_start": 0.0, "segment": 1, "start": 1.0, "end": 2.0,
+                "corrected_end": 1.5, "overshoot": "전사 내용"}),
+    json.dumps({"boundary": 300.0, "prev_chunk": 0, "prev_segment": 0, "prev_end": 1.0, "next_chunk": 1,
+                "next_start": 1.0, "condition": "전사 내용"}),
+])
+def test_numeric_event_rejects_text_or_shape_drift(message):
+    from src.engines.official_colab import _numeric_event
+    category = "ColabBoundaryCheck" if "boundary" in message else "ColabTimestampCorrection"
+    assert _numeric_event(category, message) is None
