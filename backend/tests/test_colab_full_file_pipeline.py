@@ -15,7 +15,7 @@ import pytest
 from src.domain.transcription import CancellationToken, CancelRequested, StopRequested
 from src.engines.colab import AudioChunk, CHUNK_SECONDS, ColabRecoveryCache
 from src.services.colab_account_verifier import GOOGLE_USERINFO_ENDPOINT, GoogleAccountVerifier
-from src.services.colab_full_file_pipeline import ColabFullFilePipeline, PipelineError
+from src.services.colab_full_file_pipeline import ColabFullFilePipeline, PipelineError, boundary_findings
 from src.services.colab_inference_worker import MODEL_REVISION
 from src.services.colab_jupyter_client import JupyterClientError, JupyterCode
 from src.services.colab_runtime_client import ColabRuntimeClient
@@ -102,7 +102,10 @@ class SharedWire:
         self.index = params.get("index")
         if self.index is not None:
             self.model.duration = self.durations[self.index]
-            self.model.rows = ([] if self.index in self.server.silent else [
+            self.model.rows = ([] if self.index in self.server.silent else
+                               [SimpleNamespace(start=a, end=b, text=t)
+                                for a, b, t in self.server.rows_by_index[self.index]]
+                               if self.index in self.server.rows_by_index else [
                 SimpleNamespace(start=0.2, end=1.2, text=f"한국어 조각 {self.index}")])
             self.model.decode_fail = self.index == self.server.fail_decode
         exec(message["content"]["code"], self.namespace)
@@ -135,6 +138,7 @@ class FullServer(Server):
         self.contents = FakeContents()
         self.ws = SharedWire(self, model)
         self.silent = set()
+        self.rows_by_index = {}
         self.fail_decode = self.lose_decode = None
         self.after_send = self.after_http = None
         self.upload_failure = self.upload_foreign = None
@@ -895,3 +899,86 @@ def test_one_corrupt_cache_entry_preserves_its_neighbors(setup):
     result = run(setup, second)
     assert second.last_report.cache_used and len(setup.ml.decodes) == 5
     assert len(result.segments) == 4
+
+
+def _run_with_events(setup, pipeline):
+    events = []
+    result = pipeline.transcribe(setup.source, CancellationToken(),
+                                 lambda *args: events.append(args), lambda _: None)
+    return result, events
+
+
+def test_overshoot_inside_lecture_is_normalized_merged_and_reported(setup):
+    # #290: chunk 1 speech runs across the 600 s cut; the decoder times it past
+    # the chunk's audio. Text is kept, end normalized, the merge stays ordered.
+    setup.server.rows_by_index = {
+        0: [(0.2, 1.2, "첫 조각")],
+        1: [(290.0, 298.5, " 경계 앞"), (298.5, 305.88, " 경계 문장")],
+        2: [(0.0, 3.0, " 다음 조각")],
+    }
+    pipeline = setup.pipeline((300.0, 300.0, 12.0))
+    result, events = _run_with_events(setup, pipeline)
+    assert pipeline.last_report.status == "COMPLETED"
+    assert [(s.start, s.end, s.text) for s in result.segments] == [
+        (0.2, 1.2, "첫 조각"), (590.0, 598.5, " 경계 앞"), (598.5, 600.0, " 경계 문장"),
+        (600.0, 603.0, " 다음 조각")]
+    corrections = [json.loads(m) for level, category, m in events if category == "ColabTimestampCorrection"]
+    assert corrections == [{"chunk": 1, "chunk_start": 300.0, "segment": 1, "start": 298.5,
+                            "end": 305.88, "corrected_end": 300.0, "overshoot": 5.88}]
+    assert not [e for e in events if e[1] == "ColabBoundaryCheck"]
+    cached = json.loads((setup.cache._file_dir(setup.source) / "manifest.json").read_bytes()
+                        ) if (setup.cache._file_dir(setup.source) / "manifest.json").exists() else None
+    assert cached is None  # completed run clears its recovery cache
+
+
+def test_final_chunk_overshoot_ends_at_lecture_length(setup):
+    setup.server.rows_by_index = {0: [(0.2, 1.2, "앞")], 1: [(10.5, 14.0, " 마지막 말")]}
+    result, events = _run_with_events(setup, setup.pipeline((300.0, 12.0)))
+    assert (result.segments[-1].start, result.segments[-1].end) == (310.5, 312.0)
+    assert result.text == "앞" + chr(10) + " 마지막 말"
+    assert [json.loads(m)["overshoot"] for _, c, m in events if c == "ColabTimestampCorrection"] == [2.0]
+
+
+def test_failed_chunk_resumes_from_its_index_after_normalization(setup):
+    durations = (300.0, 300.0, 300.0, 12.0)
+    setup.server.rows_by_index = {2: [(299.0, 301.0, "잘못된 시작"), (300.5, 302.0, "범위 밖")]}
+    with pytest.raises(PipelineError):
+        run(setup, setup.pipeline(durations))
+    manifest = setup.cache._file_dir(setup.source) / "manifest.json"
+    before = manifest.read_bytes()
+    assert sorted(json.loads(before)["completed"]) == ["0", "1"]
+    setup.server.rows_by_index = {2: [(299.0, 306.0, "경계 문장")]}
+    setup.server.ws.namespace = {}
+    decoded_before = len(setup.ml.decodes)
+    second = setup.pipeline(durations)
+    result, events = _run_with_events(setup, second)
+    assert second.last_report.cache_used and len(setup.ml.decodes) - decoded_before == 2
+    assert [s.end for s in result.segments][2] == 900.0
+
+
+def test_start_beyond_audio_fails_with_segment_facts(setup):
+    setup.server.rows_by_index = {1: [(1.0, 2.0, "앞"), (12.5, 13.0, "범위 밖")]}
+    pipeline = setup.pipeline((300.0, 12.0))
+    with pytest.raises(PipelineError):
+        run(setup, pipeline)
+    diagnostic = pipeline.last_report.diagnostic
+    assert diagnostic["condition"] == "start_beyond_duration" and diagnostic["segment"] == 1
+    assert diagnostic["chunk"] == 1 and pipeline.last_report.completed_indices == (0,)
+
+
+def test_boundary_findings_flag_overlap_and_repeated_text_without_editing():
+    from src.domain.transcription import TranscriptionResult
+    def result(rows):
+        return TranscriptionResult.from_engine_payload(
+            {"text": "".join(t for _, _, t in rows), "language": "ko",
+             "segments": [{"start": a, "end": b, "text": t} for a, b, t in rows]})
+    chunks = [AudioChunk(0, Path("a"), 0.0, 300.0), AudioChunk(1, Path("b"), 300.0, 300.0),
+              AudioChunk(2, Path("c"), 600.0, 12.0)]
+    completed = {0: result([(1.0, 300.0, " 같은 말 ")]), 1: result([(0.0, 299.9, "같은  말")]),
+                 2: result([(0.0, 1.0, "다른 말")])}
+    assert boundary_findings(chunks, completed) == [
+        {"boundary": 300.0, "prev_chunk": 0, "prev_segment": 0, "prev_end": 300.0, "next_chunk": 1,
+         "next_start": 300.0, "condition": "repeated_text"}]
+    completed[1] = result([(0.0, 300.3, "앞"), ])
+    assert [f["condition"] for f in boundary_findings(chunks, completed)] == ["overlap"]
+    assert completed[1].segments[0].end == 300.3  # audit never edits rows

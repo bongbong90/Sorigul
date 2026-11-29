@@ -139,6 +139,35 @@ class _BoundRuntime:
             return runtime
 
 
+def _same_text(a, b):
+    return " ".join(a.split()) == " ".join(b.split()) != ""
+
+
+def boundary_findings(chunks, completed):
+    """Audit every split boundary of a fully decoded file; never edits rows.
+
+    Splits are hard cuts (no audio overlap), so a row reaching past the next
+    chunk's first row, or the same text on both sides, indicates a decoding
+    artifact worth a diagnostic. Numbers and enums only (no transcript text).
+    """
+    ordered = sorted(chunks, key=lambda item: item.index)
+    findings = []
+    for before, after in zip(ordered, ordered[1:]):
+        left, right = completed[before.index].segments, completed[after.index].segments
+        if not left or not right:
+            continue
+        prev_end = before.start_seconds + left[-1].end
+        next_start = after.start_seconds + right[0].start
+        base = {"boundary": after.start_seconds, "prev_chunk": before.index,
+                "prev_segment": len(left) - 1, "prev_end": round(prev_end, 3),
+                "next_chunk": after.index, "next_start": round(next_start, 3)}
+        if prev_end > next_start + TIMESTAMP_SLACK:
+            findings.append({**base, "condition": "overlap"})
+        if _same_text(left[-1].text, right[0].text):
+            findings.append({**base, "condition": "repeated_text"})
+    return findings
+
+
 def _sha256(path):
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -464,6 +493,11 @@ class ColabFullFilePipeline:
                 completed[chunk.index] = self._validate_result(report.result, chunk)
                 stage = "cache_save"
                 self.cache.save(source, signature, completed)
+                for item in report.timestamp_corrections:
+                    # Numbers only; the worker normalized this end and the client
+                    # matched it against the payload row (#290).
+                    event_callback("warning", "ColabTimestampCorrection", json.dumps({
+                        "chunk": chunk.index, "chunk_start": chunk.start_seconds, **item}, sort_keys=True))
                 unclean = not report.cleanup.files_deleted or not report.cleanup.kernel_retained
                 if unclean and len(completed) < len(chunks):
                     # The next chunk needs this kernel and output dir.
@@ -479,6 +513,8 @@ class ColabFullFilePipeline:
                 raise PipelineError("SOURCE_OR_CHUNKS_CHANGED", "INPUT_INVALID")
             chunk_index = None
             stage = "merge"
+            for finding in boundary_findings(chunks, completed):
+                event_callback("warning", "ColabBoundaryCheck", json.dumps(finding, sort_keys=True))
             result = DirectColabEngine._merge(chunks, completed)
             result.metadata["colab_recovery_cache_used"] = used_cache
             state, clear_cache = "COMPLETED", True
@@ -490,7 +526,7 @@ class ColabFullFilePipeline:
             error = exc if isinstance(exc, (PipelineError, RuntimeClientError, TransferError, InferenceError, EngineError)) else PipelineError("PIPELINE_FAILED")
             if isinstance(exc, ResultViolation):
                 error = PipelineError("CHUNK_RESULT_INVALID", "RESULT_INVALID")
-                diagnostic = {"condition": str(exc)}
+                diagnostic = {**exc.facts, "condition": str(exc)}
             signals.add(self._signal(error))
             if diagnostic is None and inference is not None:
                 diagnostic = getattr(inference, "last_diagnostic", None)

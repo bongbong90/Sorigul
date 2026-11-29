@@ -23,7 +23,8 @@ def _record_failure(report, error, event_callback):
     facts = getattr(report, "diagnostic", None) or {}
     # Copy only controller fields and validated worker enums. Remote exception
     # messages, runtime probes, request data and transcript never enter either sink.
-    detail = {k: facts[k] for k in ("stage", "chunk", "condition", "line", "location", "status") if k in facts}
+    detail = {k: facts[k] for k in ("stage", "chunk", "condition", "line", "location", "status",
+                                    "segment", "start", "end", "duration", "overshoot") if k in facts}
     detail["code"] = getattr(report, "error_code", None) or getattr(error, "code", "PIPELINE_FAILED")
     detail.setdefault("stage", "pipeline")
     detail.setdefault("condition", detail["code"])
@@ -35,6 +36,10 @@ def _record_failure(report, error, event_callback):
         detail["location"] = f"{frame.tb_frame.f_code.co_name}:{frame.tb_lineno}"
     message = json.dumps(detail, sort_keys=True)
     event_callback("error", "ColabDiagnostic", message)
+    _write_core_log(logging.ERROR, message)
+
+
+def _write_core_log(level, message):
     try:
         with _log_lock:
             directory = get_app_data_dir() / "logs"
@@ -42,11 +47,35 @@ def _record_failure(report, error, event_callback):
             handler = RotatingFileHandler(directory / "core.log", maxBytes=1024 * 1024,
                                           backupCount=3, encoding="utf-8")
             try:
-                handler.emit(logging.LogRecord("core", logging.ERROR, "", 0, message, (), None))
+                handler.emit(logging.LogRecord("core", level, "", 0, message, (), None))
             finally:
                 handler.close()
     except OSError:
         pass  # The Job event still carries the same evidence.
+
+
+# Pipeline diagnostics allowed through as Job events (#290): numbers and fixed
+# enums only, re-serialized here so no remote text can ride along.
+_NUMERIC_EVENTS = {
+    "ColabTimestampCorrection": ({"chunk", "chunk_start", "segment", "start", "end", "corrected_end", "overshoot"}, set()),
+    "ColabBoundaryCheck": ({"boundary", "prev_chunk", "prev_segment", "prev_end", "next_chunk", "next_start"},
+                           {"overlap", "repeated_text"}),
+}
+
+
+def _numeric_event(category, message):
+    numbers, conditions = _NUMERIC_EVENTS[category]
+    try:
+        value = json.loads(message)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(value, dict) or set(value) != numbers | ({"condition"} if conditions else set()):
+        return None
+    if conditions and value["condition"] not in conditions:
+        return None
+    if any(type(value[k]) not in (int, float) or not math.isfinite(value[k]) for k in numbers):
+        return None
+    return json.dumps(value, sort_keys=True)
 
 
 class OfficialColabEngineError(EngineError):
@@ -194,6 +223,12 @@ class OfficialColabJobEngine:
                     event_callback("info", category, MESSAGES[state])
                     if state in PREPARATION_PROGRESS:
                         report_progress(PREPARATION_PROGRESS[state])
+                    return
+            if category in _NUMERIC_EVENTS:
+                clean = _numeric_event(category, message)
+                if clean is not None:
+                    event_callback("warning", category, clean)
+                    _write_core_log(logging.WARNING, category + " " + clean)
                     return
             # Do not let arbitrary remote content become a Job event/log.
             event_callback("info", "Colab", "전사 작업을 진행하고 있습니다.")

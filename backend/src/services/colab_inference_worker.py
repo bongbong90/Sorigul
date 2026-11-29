@@ -27,25 +27,40 @@ import math
 
 MAX_TEXT_BYTES = 128 * 1024
 MAX_ROWS = 4000
+# Raw decoder output may end past the decoded audio (#290): faster-whisper 1.2.1
+# never clips the last window's timestamp tokens to the audio length (the 30 s
+# input window is zero-padded). The worker therefore normalizes an end that
+# overshoots by at most one Whisper window, for a segment that starts inside the
+# audio, and reports each correction. Every later validator (client download,
+# pipeline, cache) receives normalized rows and keeps the strict slack.
+WHISPER_WINDOW_SECONDS = 30.0
+MAX_END_CORRECTIONS = 32
 # JSON may escape each text byte sixfold and includes two copies of the text.
-MAX_RESULT_BYTES = 12 * MAX_TEXT_BYTES + 160 * MAX_ROWS + 4096
+MAX_RESULT_BYTES = 12 * MAX_TEXT_BYTES + 160 * MAX_ROWS + 160 * MAX_END_CORRECTIONS + 4096
 TIMESTAMP_SLACK = 0.15
 
 class ResultViolation(ValueError):
-    pass
+    # str(exc) stays the bare condition; facts carry finite numbers only.
+    def __init__(self, condition, **facts):
+        super().__init__(condition)
+        self.facts = {k: v for k, v in facts.items()
+                      if type(v) is int or (type(v) is float and math.isfinite(v))}
 
 def check_duration(duration):
     if type(duration) not in (int, float) or not math.isfinite(duration) or not 0 < duration <= 301:
         raise ResultViolation("duration_invalid")
-def checked_end(start, end, previous, duration):
+def checked_end(start, end, previous, duration, allowance=TIMESTAMP_SLACK):
     if any(type(v) not in (float, int) or not math.isfinite(v) for v in (start, end)):
         raise ResultViolation("timestamp_invalid")
+    facts = {"start": round(float(start), 3), "end": round(float(end), 3), "duration": round(float(duration), 3)}
     if end < start or (previous and (start < previous["start"] or end < previous["end"])):
-        raise ResultViolation("timestamp_reversed")
-    if start < 0 or start >= duration or end == start:
-        raise ResultViolation("interval_invalid")
-    if end > duration + TIMESTAMP_SLACK:
-        raise ResultViolation("end_beyond_duration")
+        raise ResultViolation("timestamp_reversed", **facts)
+    if start < 0 or end == start:
+        raise ResultViolation("interval_invalid", **facts)
+    if start >= duration:
+        raise ResultViolation("start_beyond_duration", **facts)
+    if end > duration + allowance:
+        raise ResultViolation("end_beyond_duration", overshoot=round(float(end - duration), 3), **facts)
     return min(end, duration)
 
 def repeated_phrase(rows):
@@ -295,7 +310,7 @@ def _sorigul_worker(params):
                 "input_sha256": params["sha256"], "complete": True,
                 "error_code": None, "device": None, "compute_type": None,
                 "gpu_error": None, "silence": False, "payload": None, "duration_seconds": None,
-                "diagnostic": None}
+                "diagnostic": None, "timestamp_corrections": []}
     previous_logging = logging.root.manager.disable
     try:
         logging.disable(logging.CRITICAL)
@@ -390,10 +405,21 @@ def _sorigul_worker(params):
                     check_duration(duration)
                     envelope["duration_seconds"] = duration
                     stage = "inference"
+                    corrections = []
                     for s in segments:
-                        end = checked_end(s.start, s.end, rows[-1] if rows else None, duration)
-                        if not isinstance(s.text, str) or not s.text.strip():
-                            raise ResultViolation("empty_text")
+                        try:
+                            end = checked_end(s.start, s.end, rows[-1] if rows else None, duration,
+                                              allowance=WHISPER_WINDOW_SECONDS)
+                            if not isinstance(s.text, str) or not s.text.strip():
+                                raise ResultViolation("empty_text")
+                            if end != s.end:
+                                if len(corrections) == MAX_END_CORRECTIONS:
+                                    raise ResultViolation("end_correction_limit")
+                                corrections.append({"segment": len(rows), "start": s.start,
+                                                    "end": s.end, "corrected_end": end})
+                        except ResultViolation as exc:
+                            exc.facts.setdefault("segment", len(rows))
+                            raise
                         rows.append({"start": s.start, "end": end, "text": s.text})
                         text_bytes += len(s.text.encode("utf-8"))
                         check_size(rows, text_bytes)
@@ -403,6 +429,7 @@ def _sorigul_worker(params):
                     envelope["payload"] = {"text": "".join(s["text"] for s in rows),
                                            "language": "ko", "segments": rows}
                     envelope["silence"] = not rows
+                    envelope["timestamp_corrections"] = corrections
                 except ResultViolation as exc:
                     raise Failure("RESULT_INVALID", "result", exc) from None
                 except Failure:
@@ -413,11 +440,13 @@ def _sorigul_worker(params):
     except Failure as exc:
         envelope["error_code"] = str(exc)
         envelope["payload"] = None
+        envelope["timestamp_corrections"] = []
         if isinstance(exc.cause, ResultViolation):
             frame = exc.cause.__traceback__
             while frame.tb_next:
                 frame = frame.tb_next
-            envelope["diagnostic"] = {"stage": "result", "condition": str(exc.cause), "line": frame.tb_lineno}
+            envelope["diagnostic"] = {**exc.cause.facts, "stage": "result",
+                                      "condition": str(exc.cause), "line": frame.tb_lineno}
         elif exc.stage is not None:
             try:
                 envelope["diagnostic"] = diagnose(exc.stage, exc.cause)
@@ -435,7 +464,7 @@ def _sorigul_worker(params):
         logging.disable(previous_logging)
     raw = json.dumps(envelope, ensure_ascii=False, allow_nan=False).encode("utf-8")
     if len(raw) > MAX_RESULT_BYTES:
-        envelope.update(error_code="RESULT_INVALID", payload=None, silence=False, diagnostic={"stage": "result", "condition": "envelope_limit", "line": 0})
+        envelope.update(error_code="RESULT_INVALID", payload=None, silence=False, timestamp_corrections=[], diagnostic={"stage": "result", "condition": "envelope_limit", "line": 0})
         raw = json.dumps(envelope).encode("utf-8")
     with (output_dir / "result.tmp").open("xb") as result:
         result.write(raw)

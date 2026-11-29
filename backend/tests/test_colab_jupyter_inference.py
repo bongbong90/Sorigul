@@ -3,6 +3,7 @@
 import base64
 import importlib.metadata
 import json
+import math
 import logging
 import socket
 import sys
@@ -700,7 +701,8 @@ def test_never_ready_runtime_fails_clean_without_any_kernel_post(setup):
     assert ("POST", "/api/kernels") not in setup.server.calls
     assert not report.cleanup.cleanup_required
 
-@pytest.mark.parametrize("end,condition", [(300.12, None), (315, "end_beyond_duration"),
+@pytest.mark.parametrize("end,condition", [(300.12, None), (315, None), (330.04, None),
+                                           (330.05, "end_beyond_duration"),
                                            (298, "timestamp_reversed"), (299, "interval_invalid")])
 def test_decoded_duration_contract(setup, end, condition):
     setup.ml.duration = 300.04
@@ -709,9 +711,87 @@ def test_decoded_duration_contract(setup, end, condition):
     if condition:
         assert report.error_code is Code.RESULT_INVALID
         assert report.diagnostic["condition"] == condition and report.diagnostic["line"] > 0
+        assert report.diagnostic["segment"] == 0 and report.timestamp_corrections == ()
     else:
         assert report.result.segments[0].end == report.result.metadata["duration_seconds"] == 300.04
         assert report.result.text == "마지막 문장"
+        assert report.timestamp_corrections == ({"segment": 0, "start": 299, "end": end,
+                                                 "corrected_end": 300.04,
+                                                 "overshoot": round(end - 300.04, 3)},)
+
+
+def test_last_window_overshoot_keeps_every_row_and_reports_correction(setup):
+    # #290 chunk 5 shape: speech continues across the 300 s cut and faster-whisper
+    # times the last row past the decoded audio (Local reference: 1799.12-1805.88).
+    setup.ml.duration = 300.0
+    setup.ml.rows = [SimpleNamespace(start=280.4, end=291.0, text="앞 문장"),
+                     SimpleNamespace(start=291.0, end=299.12, text=" 중간 문장"),
+                     SimpleNamespace(start=299.12, end=305.88, text=" 경계 문장")]
+    report = setup.adapter().run(0)
+    assert report.status == "OK"
+    assert report.result.text == "앞 문장 중간 문장 경계 문장"
+    assert [(s.start, s.end) for s in report.result.segments] == [
+        (280.4, 291.0), (291.0, 299.12), (299.12, 300.0)]
+    assert report.timestamp_corrections == ({"segment": 2, "start": 299.12, "end": 305.88,
+                                             "corrected_end": 300.0, "overshoot": 5.88},)
+
+
+def test_excessive_overshoot_reports_segment_and_amount(setup):
+    setup.ml.duration = 300.0
+    setup.ml.rows = [SimpleNamespace(start=10.0, end=12.0, text="정상"),
+                     SimpleNamespace(start=299.5, end=345.25, text="비정상")]
+    report = setup.adapter().run(0)
+    assert report.error_code is Code.RESULT_INVALID
+    assert {k: report.diagnostic[k] for k in ("stage", "condition", "segment", "start", "end",
+                                               "duration", "overshoot")} == {
+        "stage": "result", "condition": "end_beyond_duration", "segment": 1,
+        "start": 299.5, "end": 345.25, "duration": 300.0, "overshoot": 45.25}
+
+
+@pytest.mark.parametrize("start,end,condition", [(300.0, 301.0, "start_beyond_duration"),
+                                                 (float("nan"), 2.0, "timestamp_invalid"),
+                                                 (1.0, float("inf"), "timestamp_invalid")])
+def test_start_outside_audio_and_corrupt_numbers_still_fail(setup, start, end, condition):
+    setup.ml.duration = 300.0
+    setup.ml.rows = [SimpleNamespace(start=start, end=end, text="문장")]
+    report = setup.adapter().run(0)
+    assert report.error_code is Code.RESULT_INVALID
+    assert report.diagnostic["condition"] == condition
+    assert all(math.isfinite(v) for v in report.diagnostic.values() if isinstance(v, float))
+
+
+def test_correction_count_is_bounded(setup):
+    setup.ml.duration = 300.0
+    setup.ml.rows = [SimpleNamespace(start=299.0 + i * 0.01, end=301.0 + i * 0.01, text=f"문장{i}")
+                     for i in range(33)]
+    report = setup.adapter().run(0)
+    assert report.error_code is Code.RESULT_INVALID
+    assert report.diagnostic["condition"] == "end_correction_limit"
+    assert report.diagnostic["segment"] == 32
+
+
+@pytest.mark.parametrize("tamper", [
+    lambda c: c[0].update(end=400.0),
+    lambda c: c[0].update(corrected_end=299.0),
+    lambda c: c[0].update(segment=0),
+    lambda c: c.append(dict(c[0])),
+    lambda c: c.clear(),
+    lambda c: c[0].update(extra=1),
+])
+def test_reported_correction_must_match_payload(setup, tamper):
+    setup.ml.duration = 300.0
+    setup.ml.rows = [SimpleNamespace(start=1.0, end=2.0, text="앞"),
+                     SimpleNamespace(start=299.0, end=303.0, text="끝")]
+    def mutate(raw):
+        value = json.loads(raw)
+        tamper(value["timestamp_corrections"])
+        if not value["timestamp_corrections"]:
+            value["payload"]["segments"][1]["end"] = 303.0  # hide the change entirely
+        return json.dumps(value).encode()
+    setup.server.mutate = mutate
+    report = setup.adapter().run(0)
+    assert report.error_code is Code.RESULT_INVALID
+    assert report.diagnostic["stage"] == "download_validation"
 
 
 def test_download_validates_against_short_actual_audio(setup):
