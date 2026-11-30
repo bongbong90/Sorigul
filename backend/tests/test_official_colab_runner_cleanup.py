@@ -342,3 +342,57 @@ def test_engines_without_session_keep_propagating_unexpected_scan_errors(tmp_pat
     with pytest.raises(ValueError):
         TranscriptionRunner(manager, lambda _: LocalEngine()).run(job.job_id, token)
     assert not token.is_finished
+
+
+# 6. Upload failure vs Runtime cleanup failure are reported separately (#296) ----
+
+def lose_first_upload_reply(env):
+    """The only PUT of chunk 0 is applied but its reply times out: the file's
+    creator is unproven, so it is skipped by file cleanup and goes with the Runtime."""
+    import base64
+    from src.services.colab_jupyter_client import JupyterClientError, JupyterCode
+
+    def hook(method, path, body, number):
+        if method == "PUT" and path.endswith("chunk-00000.mp3"):
+            env.server.contents.files[path] = bytearray(base64.b64decode(body["content"]))
+            raise JupyterClientError(JupyterCode.NETWORK_TIMEOUT)
+    env.server.contents.hooks.append(hook)
+
+
+def test_296_upload_failure_with_deleted_runtime_is_not_a_cleanup_failure(env, monkeypatch):
+    from src.engines import official_colab
+    monkeypatch.setattr(official_colab, "get_app_data_dir", lambda: env.root / "app-data")
+    env.install()
+    lose_first_upload_reply(env)
+    finished = run(env, create(env))
+    assert finished.status is FileStatus.FAILED
+    assert finished.error == official_colab.UPLOAD_MESSAGES["TIMEOUT"] + " 완료된 조각은 보관되어 있습니다."
+    assert "정리" not in finished.error and not cleanup_failed_event(finished)
+    assert len(posts(env)) == 1 and len(deletes(env)) == 1
+    assert [r.state for r in records(env)] == [OwnershipState.CLEANED]
+    diagnostic, = [json.loads(e.message) for e in finished.events if e.category == "ColabDiagnostic"]
+    assert {k: diagnostic[k] for k in ("stage", "chunk", "code", "failure", "request", "requests_total",
+                                        "acknowledged", "http_status", "ownership", "remote_may_exist",
+                                        "reconcile")} == {
+        "stage": "upload", "chunk": 0, "code": "STATE_UNCERTAIN", "failure": "TIMEOUT", "request": 1,
+        "requests_total": 1, "acknowledged": 0, "http_status": 0, "ownership": "UNCERTAIN",
+        "remote_may_exist": True, "reconcile": "NOT_ATTEMPTED"}
+    assert type(diagnostic["elapsed_ms"]) is int
+    log = (env.root / "app-data" / "logs" / "core.log").read_text(encoding="utf-8")
+    assert '"failure": "TIMEOUT"' in log and TOKEN_FRAGMENT not in log
+
+
+TOKEN_FRAGMENT = "mock-proxy-secret"
+
+
+def test_296_upload_failure_with_failed_runtime_delete_reports_both(env, monkeypatch):
+    from src.engines import official_colab
+    monkeypatch.setattr(official_colab, "get_app_data_dir", lambda: env.root / "app-data")
+    env.install()
+    env.faults.delete_status = 500
+    lose_first_upload_reply(env)
+    finished = run(env, create(env))
+    assert finished.status is FileStatus.FAILED and cleanup_failed_event(finished)
+    assert finished.error.startswith(official_colab.UPLOAD_MESSAGES["TIMEOUT"])
+    assert finished.error.endswith(REMOTE_CLEANUP_UNCONFIRMED_MESSAGE)
+    assert [r.state for r in records(env)] == [OwnershipState.CLEANUP_REQUIRED]

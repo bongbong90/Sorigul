@@ -24,7 +24,7 @@ from src.engines.colab import CHUNK_SECONDS, ColabRecoveryCache, DirectColabEngi
 from src.services.colab_inference_worker import MAX_RESULT_BYTES, MODEL_REVISION, PACKAGES
 from src.services.colab_result_normalizer import (
     TIMESTAMP_SLACK, ResultViolation, check_duration, check_normalized, check_raw_payload, check_size,
-    normalize_rows,
+    normalize_rows, quality_findings,
 )
 from src.services.colab_jupyter_client import _connect_ws, _http_request
 from src.services.colab_jupyter_files import (
@@ -319,6 +319,9 @@ class ColabFullFilePipeline:
                 "condition": ",".join(item["kinds"]),
                 **{k: item[k] for k in ("segment", "start", "end", "corrected_start", "corrected_end", "duration", "overshoot")},
             }, sort_keys=True))
+        for finding in quality_findings(corrections)[:self.MAX_CORRECTION_EVENTS]:
+            event_callback("warning", "ColabQualityCheck", json.dumps(
+                {"chunk": chunk.index, "chunk_start": chunk.start_seconds, **finding}, sort_keys=True))
         if not rows and not raw["silence"]:
             raise ResultViolation("empty_text")
         text = "".join(row["text"] for row in rows)
@@ -331,6 +334,24 @@ class ColabFullFilePipeline:
                 version=1, scope="chunk", engine="official_colab", model_revision=MODEL_REVISION,
                 status="verified", duration_seconds=duration, index=chunk.index, input_sha256=proof_entry[3]))
         return self._validate_result(result, chunk)
+
+    @staticmethod
+    def _upload_facts(record):
+        """Numbers of the failed request (#296). 0 means "none": no request
+        failed, or no HTTP reply arrived."""
+        return {"request": record.failed_request or 0, "requests_total": record.chunks_total,
+                "acknowledged": record.chunks_acknowledged, "elapsed_ms": record.request_elapsed_ms or 0,
+                "http_status": record.http_status or 0,
+                "condition": record.failure.value if record.failure is not None else "NONE"}
+
+    def _upload_diagnostic(self, record):
+        facts = self._upload_facts(record)
+        return {**{k: v for k, v in facts.items() if k != "condition"},
+                "failure": facts["condition"], "condition": (record.error_code or TransferCode.NOT_OWNED).value,
+                "ownership": record.ownership.value, "remote_may_exist": record.remote_may_exist,
+                "reconcile": ("VERIFIED" if record.status is TransferStatus.VERIFIED else "UNVERIFIED")
+                if record.reconciled else "NOT_ATTEMPTED",
+                "verification": record.verification_error.value if record.verification_error else "NONE"}
 
     def release_cache(self, source_path):
         """Drop this file's chunk cache and raw responses. Only for the caller
@@ -627,6 +648,9 @@ class ColabFullFilePipeline:
                 token.raise_if_requested()
                 for attempt in range(2):
                     token.raise_if_requested()
+                    # Uncertainty from any other source (provisioning, an earlier
+                    # attempt) must survive a recovery of this upload.
+                    uncertain_before = "REMOTE_STATE_UNCERTAIN" in signals
                     upload = transfer.upload(chunk.index, chunk.path)
                     if upload.status is TransferStatus.STATE_UNCERTAIN:
                         signals.add("REMOTE_STATE_UNCERTAIN")
@@ -637,10 +661,24 @@ class ColabFullFilePipeline:
                         event_callback("warning", "Colab", "전송 전 연결을 한 번 다시 확인합니다.")
                         continue
                     break
+                if (upload.status is TransferStatus.STATE_UNCERTAIN and upload.all_chunks_sent
+                        and upload.ownership is RemoteOwnership.OWNED):
+                    # Every request was sent and the first 201 proved we created
+                    # the file; only a reply was lost. One read-only GET decides:
+                    # a matching remote SHA256 promotes it, anything else (size
+                    # only, mismatch, no hash, failed GET) keeps the stop (#296).
+                    failed = upload
+                    upload = transfer.reconcile(chunk.index)
+                    if upload.status is TransferStatus.VERIFIED:
+                        if not uncertain_before:
+                            signals.discard("REMOTE_STATE_UNCERTAIN")  # only this upload's doubt
+                        event_callback("warning", "ColabUploadRecovered", json.dumps(
+                            {"chunk": chunk.index, **self._upload_facts(failed)}, sort_keys=True))
                 if (upload.ownership is not RemoteOwnership.OWNED or not upload.completed
                         or not upload.all_chunks_sent or upload.chunks_acknowledged != upload.chunks_total):
                     if upload.status is TransferStatus.STATE_UNCERTAIN:
                         signals.add("REMOTE_STATE_UNCERTAIN")
+                    diagnostic = self._upload_diagnostic(upload)
                     raise PipelineError((upload.error_code or TransferCode.NOT_OWNED).value,
                                         self._signal(TransferError(upload.error_code or TransferCode.NOT_OWNED)))
                 if upload.sha256 != proof[chunk.index][3]:

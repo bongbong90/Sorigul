@@ -1093,3 +1093,153 @@ def test_repetition_loop_fails_as_content_but_keeps_raw(setup):
     assert pipeline.last_report.diagnostic["condition"] == "repetition_suspected"
     assert (setup.cache._file_dir(setup.source) / "raw" / "00001.json").exists()
     assert pipeline.release_cache(setup.source) is False
+
+
+# #296 upload failures: facts, and recovery of a lost final reply ------------
+
+def split_uploads(setup, monkeypatch, *, size=512):
+    """Upload each synthetic chunk in several PUTs (the real 4 MiB default would
+    send them in one)."""
+    import functools
+    import src.services.colab_jupyter_files as files
+    monkeypatch.setattr(files, "MIN_CHUNK_BYTES", 256)
+    pipeline = setup.pipeline()
+    pipeline._transfer_factory = functools.partial(files.ColabJupyterFileTransfer, chunk_bytes=size)
+    return pipeline
+
+
+def lose_reply(setup, index, marker, *, applied=True, times=1):
+    """The PUT carrying `marker` for chunk `index` reaches the server (or not)
+    but its reply is lost as a timeout."""
+    import base64
+    contents, left = setup.server.contents, {"n": times}
+
+    def hook(method, path, body, number):
+        if (left["n"] and method == "PUT" and path.endswith(f"chunk-{index:05d}.mp3")
+                and body.get("chunk") == marker):
+            left["n"] -= 1
+            if applied:
+                data = base64.b64decode(body["content"])
+                if marker in (None, 1):
+                    contents.files[path] = bytearray(data)
+                else:
+                    contents.files[path] += data
+                Path(path).write_bytes(bytes(contents.files[path]))
+            raise JupyterClientError(JupyterCode.NETWORK_TIMEOUT)
+    contents.hooks.append(hook)
+
+
+def collect(setup, pipeline):
+    events = []
+    try:
+        result = pipeline.transcribe(setup.source, CancellationToken(),
+                                     lambda *args: events.append(args), lambda _: None)
+    except PipelineError as exc:
+        return None, exc, events
+    return result, None, events
+
+
+def test_296_lost_final_reply_is_recovered_by_remote_sha256_without_resend(setup, monkeypatch):
+    pipeline = split_uploads(setup, monkeypatch)
+    lose_reply(setup, 1, -1)
+    result, error, events = collect(setup, pipeline)
+    assert error is None and result.text == "한국어 조각 0\n한국어 조각 1"
+    assert len(setup.ml.decodes) == 2 and pipeline.last_report.status == "COMPLETED"
+    recovered, = [json.loads(m) for _, c, m in events if c == "ColabUploadRecovered"]
+    total = recovered["requests_total"]
+    assert total > 1 and recovered == {"chunk": 1, "request": total, "requests_total": total,
+                                       "acknowledged": total - 1, "elapsed_ms": recovered["elapsed_ms"],
+                                       "http_status": 0, "condition": "TIMEOUT"}
+    puts = [c for c in setup.server.contents.calls if c[0] == "PUT" and c[1].endswith("chunk-00001.mp3")]
+    assert len(puts) == total  # nothing was re-sent or appended twice
+
+
+@pytest.mark.parametrize("fault", ["hash_unsupported", "not_applied"])
+def test_296_lost_final_reply_without_matching_hash_stops_and_keeps_cache(setup, monkeypatch, fault):
+    pipeline = split_uploads(setup, monkeypatch)
+    setup.server.contents.hash_supported = fault != "hash_unsupported"
+    lose_reply(setup, 1, -1, applied=fault != "not_applied")
+    result, error, events = collect(setup, pipeline)
+    assert result is None and error.code == "STATE_UNCERTAIN"
+    assert not [e for e in events if e[1] == "ColabUploadRecovered"]
+    report = pipeline.last_report
+    assert report.completed_indices == (0,) and len(setup.ml.decodes) == 1
+    facts = report.diagnostic
+    assert facts["stage"] == "upload" and facts["chunk"] == 1 and facts["condition"] == "STATE_UNCERTAIN"
+    assert facts["failure"] == "TIMEOUT" and facts["request"] == facts["requests_total"] > 1
+    assert facts["acknowledged"] == facts["requests_total"] - 1 and facts["http_status"] == 0
+    assert facts["ownership"] == "OWNED" and facts["remote_may_exist"] is True
+    assert facts["reconcile"] == "UNVERIFIED"
+    assert facts["verification"] == ("INTEGRITY_MISMATCH" if fault == "not_applied" else "NONE")
+    puts = [c for c in setup.server.contents.calls if c[0] == "PUT" and c[1].endswith("chunk-00001.mp3")]
+    assert len(puts) == facts["requests_total"]
+    file_dir = setup.cache._file_dir(setup.source)
+    assert json.loads((file_dir / "manifest.json").read_text(encoding="utf-8"))["completed"].keys() == {"0"}
+    assert (file_dir / "raw" / "00000.json").exists()
+
+
+@pytest.mark.parametrize("marker,ownership", [(None, "UNCERTAIN"), (2, "OWNED")])
+def test_296_unproven_or_partial_upload_is_never_reconciled(setup, monkeypatch, marker, ownership):
+    # None: one-request upload whose only (first) reply is lost -> creator unproven.
+    # 2: an interim reply is lost -> not every request was sent.
+    pipeline = split_uploads(setup, monkeypatch) if marker == 2 else setup.pipeline()
+    lose_reply(setup, 1, marker)
+    _, error, _ = collect(setup, pipeline)
+    facts = pipeline.last_report.diagnostic
+    assert error is not None and facts["reconcile"] == "NOT_ATTEMPTED"
+    assert facts["ownership"] == ownership and facts["failure"] == "TIMEOUT"
+    hashed = [c for c in setup.server.contents.calls if c[0] == "GET" and "hash=1" in c[2]
+              and c[1].endswith("chunk-00001.mp3")]
+    assert hashed == [] and len(setup.ml.decodes) == 1
+
+
+def checkpoint_status(pipeline, setup):
+    path = pipeline._lock_paths(setup.source.resolve())[1]
+    return json.loads(path.read_text(encoding="utf-8"))["status"]
+
+
+def test_296_recovered_upload_clears_only_its_own_uncertainty(setup, monkeypatch):
+    # A recovered upload must not leave the run STATE_UNCERTAIN: the checkpoint
+    # is COMPLETED, the cache is released after the bundle, remote files and the
+    # kernel are cleaned, and the next run on the same file is not blocked.
+    pipeline = split_uploads(setup, monkeypatch)
+    lose_reply(setup, 1, -1)
+    result, error, events = collect(setup, pipeline)
+    assert error is None and result.text == "한국어 조각 0\n한국어 조각 1"
+    report = pipeline.last_report
+    assert [e for e in events if e[1] == "ColabUploadRecovered"]
+    assert report.status == "COMPLETED" and report.error_code is None
+    assert "REMOTE_STATE_UNCERTAIN" not in report.signals
+    assert not report.cleanup.cleanup_required
+    assert {Path(p).name for p in report.cleanup.uploads.deleted_paths} >= {"chunk-00000.mp3", "chunk-00001.mp3"}
+    assert setup.server.calls.count(("DELETE", "/api/kernels/owned-kernel")) == 1
+    assert checkpoint_status(pipeline, setup) == "COMPLETED"
+    file_dir = setup.cache._file_dir(setup.source)
+    assert pipeline.release_cache(setup.source) is True and not file_dir.exists()
+    again = run(setup, setup.pipeline())
+    assert again.text == result.text and checkpoint_status(pipeline, setup) == "COMPLETED"
+
+
+def test_296_recovery_keeps_uncertainty_from_another_cause(setup, monkeypatch):
+    # Chunk 0's execution lost its idle message (a separate, unresolved doubt);
+    # recovering chunk 1's upload must not erase it.
+    import dataclasses
+    pipeline = split_uploads(setup, monkeypatch)
+    lose_reply(setup, 1, -1)
+    make_inference = pipeline._inference_factory
+
+    def inference_factory(*args, **kwargs):
+        inference = make_inference(*args, **kwargs)
+        original = inference.run
+
+        def run_chunk(index):
+            report = original(index)
+            return dataclasses.replace(report, iopub_idle_received=False) if index == 0 else report
+        inference.run = run_chunk
+        return inference
+    pipeline._inference_factory = inference_factory
+    result, error, events = collect(setup, pipeline)
+    assert [e for e in events if e[1] == "ColabUploadRecovered"]
+    assert "REMOTE_STATE_UNCERTAIN" in pipeline.last_report.signals
+    assert checkpoint_status(pipeline, setup) == "STATE_UNCERTAIN"
+    assert pipeline.release_cache(setup.source) is False

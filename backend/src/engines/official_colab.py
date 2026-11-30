@@ -14,7 +14,8 @@ from src.domain.transcription import (
     CancelRequested, EngineError, ErrorCategory, StopRequested, TranscriptionResult,
 )
 from src.services.colab_full_file_pipeline import ColabFullFilePipeline, PipelineError
-from src.services.colab_result_normalizer import CORRECTION_KINDS
+from src.services.colab_jupyter_files import TransferFailure
+from src.services.colab_result_normalizer import CORRECTION_KINDS, QUALITY_KINDS
 from src.utils.paths import get_app_data_dir
 
 _log_lock = Lock()
@@ -25,7 +26,11 @@ def _record_failure(report, error, event_callback):
     # Copy only controller fields and validated worker enums. Remote exception
     # messages, runtime probes, request data and transcript never enter either sink.
     detail = {k: facts[k] for k in ("stage", "chunk", "condition", "line", "location", "status",
-                                    "segment", "start", "end", "duration", "overshoot") if k in facts}
+                                    "segment", "start", "end", "duration", "overshoot",
+                                    # upload request facts (#296): numbers, fixed enums, one bool
+                                    "request", "requests_total", "acknowledged", "elapsed_ms",
+                                    "http_status", "failure", "ownership", "remote_may_exist",
+                                    "reconcile", "verification") if k in facts}
     detail["code"] = getattr(report, "error_code", None) or getattr(error, "code", "PIPELINE_FAILED")
     detail.setdefault("stage", "pipeline")
     detail.setdefault("condition", detail["code"])
@@ -62,7 +67,20 @@ _NUMERIC_EVENTS = {
                                   "corrected_start", "corrected_end", "overshoot"}, set(CORRECTION_KINDS)),
     "ColabBoundaryCheck": ({"boundary", "prev_chunk", "prev_segment", "prev_end", "next_chunk", "next_start"},
                            {"overlap", "repeated_text"}),
+    # A lost upload reply resolved by the read-only remote SHA256 check (#296).
+    "ColabUploadRecovered": ({"chunk", "request", "requests_total", "acknowledged", "elapsed_ms", "http_status"},
+                             {kind.value for kind in TransferFailure} | {"NONE"}),
+    # Review-only quality flags; the text is unchanged (#296).
+    "ColabQualityCheck": ({"chunk", "chunk_start", "segment", "start", "end", "corrected_start", "corrected_end",
+                           "duration", "overshoot"}, set(QUALITY_KINDS)),
 }
+
+UPLOAD_MESSAGES = {
+    "TIMEOUT": "음성 조각을 Colab으로 올리는 중 응답 시간이 초과되어 작업을 중단했습니다.",
+    "CONNECTION": "음성 조각을 Colab으로 올리는 중 연결이 끊겨 작업을 중단했습니다.",
+    "HTTP_STATUS": "음성 조각을 Colab으로 올리는 중 서버가 오류 응답을 보내 작업을 중단했습니다.",
+}
+UPLOAD_MESSAGE = "음성 조각을 Colab으로 올렸는지 확인할 수 없어 작업을 중단했습니다."
 
 
 def _numeric_event(category, message):
@@ -146,6 +164,14 @@ class OfficialColabJobEngine:
         code = getattr(error, "code", None)
         code = getattr(code, "value", code)
         stage = (report.diagnostic or {}).get("stage") if report is not None and getattr(report, "diagnostic", None) else None
+        if (cleanup and report is not None and report.cleanup.runtime_files_only
+                and report.error_code not in (None, "CLEANUP_REQUIRED")):
+            # The only residue is temp files on this launch's owned Runtime, which
+            # close_session deletes; the runner reports that deletion separately
+            # (REMOTE_CLEANUP_UNCONFIRMED_MESSAGE) and the ownership store gates
+            # the next launch. Show the failure that actually stopped the run (#296).
+            cleanup, code = False, report.error_code
+            signals.discard("CLEANUP_REQUIRED")
         if cleanup or code == "CLEANUP_REQUIRED" or "CLEANUP_REQUIRED" in signals:
             return OfficialColabEngineError(
                 "CLEANUP_REQUIRED", "원격 작업 정리가 확인되지 않았습니다. 앱이 정리를 자동으로 다시 확인합니다.",
@@ -159,6 +185,17 @@ class OfficialColabJobEngine:
                 "PRIOR_EXECUTION_UNRESOLVED",
                 "이 파일의 이전 Colab 작업 정리를 확인하고 있습니다. 잠시 후 다시 시도해 주세요.",
                 local_selection_possible=local)
+        facts = (report.diagnostic or {}) if stage == "upload" else {}
+        failure = facts.get("failure")
+        if failure not in (None, "NONE") and not signals & {"AUTH_ACCESS_REQUIRED", "POLICY_USAGE_LIMIT"}:
+            # Only a failed upload request (_upload_diagnostic) reaches here; other
+            # upload-stage errors (local file change, ownership) keep their branch.
+            if failure == "HTTP_STATUS" and not (type(facts.get("http_status")) is int
+                                                 and facts["http_status"] >= 400):
+                failure = None  # e.g. a 200 "saved over an existing file" conflict
+            return OfficialColabEngineError(
+                "UPLOAD_FAILED", UPLOAD_MESSAGES.get(failure, UPLOAD_MESSAGE) + " 완료된 조각은 보관되어 있습니다.",
+                category=ErrorCategory.NETWORK)
         if "REMOTE_STATE_UNCERTAIN" in signals:
             return OfficialColabEngineError("STATE_UNCERTAIN", "원격 작업 상태를 확인할 수 없어 작업을 중단했습니다.")
         if "AUTH_ACCESS_REQUIRED" in signals:

@@ -587,3 +587,98 @@ def test_numeric_event_accepts_known_correction_kinds():
     from src.engines.official_colab import _numeric_event
     value = dict(_CORRECTION, condition="start_past_audio,end_past_audio")
     assert json.loads(_numeric_event("ColabTimestampCorrection", json.dumps(value))) == value
+
+
+def test_296_text_past_audio_is_kept_and_flagged_for_review_only(env, monkeypatch):
+    # Installed run 2026-11-29, chunk 5: the zero-padded last window yielded a
+    # closing phrase at 299.98-329.96 s. The text stays; a review flag is added.
+    from src.engines import official_colab
+    monkeypatch.setattr(official_colab, "get_app_data_dir", lambda: env.root / "app-data")
+    env.resolver()
+    env.mock.server.rows_by_index = {0: [(0.2, 1.2, "한국어 조각 0"), (299.98, 329.96, " 시청해주셔서 감사합니다.")],
+                                     1: [(0.0, 2.0, " 다음 조각")]}
+    finished = execute(env, create(env))
+    assert finished.status is FileStatus.DONE
+    paths = BundlePaths.final_for(env.source)
+    assert "시청해주셔서 감사합니다." in paths.txt.read_text(encoding="utf-8")
+    flag, = [json.loads(e.message) for e in finished.events if e.category == "ColabQualityCheck"]
+    assert flag == {"chunk": 0, "chunk_start": 0.0, "segment": 1, "condition": "text_beyond_audio",
+                    "start": 299.98, "end": 329.96, "corrected_start": 299.98, "corrected_end": 300.0,
+                    "duration": 300.0, "overshoot": 29.96}
+    log = (env.root / "app-data" / "logs" / "core.log").read_text(encoding="utf-8")
+    assert "ColabQualityCheck" in log and "시청" not in log
+
+
+def test_296_long_clipped_row_is_not_flagged(env):
+    env.resolver()
+    env.mock.server.rows_by_index = {0: [(0.2, 1.2, "한국어 조각 0"), (294.0, 300.02, " 긴 마지막 문장")],
+                                     1: [(0.0, 2.0, " 다음 조각")]}
+    finished = execute(env, create(env))
+    assert finished.status is FileStatus.DONE
+    assert [e.category for e in finished.events if e.category.startswith("ColabTimestamp")] == ["ColabTimestampCorrection"]
+    assert not [e for e in finished.events if e.category == "ColabQualityCheck"]
+
+
+_RECOVERED = {"chunk": 8, "request": 2, "requests_total": 2, "acknowledged": 1, "elapsed_ms": 30012,
+              "http_status": 0, "condition": "TIMEOUT"}
+
+
+@pytest.mark.parametrize("message", [
+    json.dumps(dict(_RECOVERED, condition="전사 내용")),
+    json.dumps(dict(_RECOVERED, elapsed_ms="30 s")),
+    json.dumps(dict(_RECOVERED, url="https://runtime.example.invalid")),
+])
+def test_296_upload_recovered_event_rejects_text_or_shape_drift(message):
+    from src.engines.official_colab import _numeric_event
+    assert _numeric_event("ColabUploadRecovered", message) is None
+
+
+def test_296_upload_recovered_and_quality_events_accept_numbers_and_enums():
+    from src.engines.official_colab import _numeric_event
+    assert json.loads(_numeric_event("ColabUploadRecovered", json.dumps(_RECOVERED))) == _RECOVERED
+    flag = {"chunk": 5, "chunk_start": 1500.0, "segment": 78, "start": 299.98, "end": 329.96,
+            "corrected_start": 299.98, "corrected_end": 300.0, "duration": 300.0, "overshoot": 29.96,
+            "condition": "text_beyond_audio"}
+    assert json.loads(_numeric_event("ColabQualityCheck", json.dumps(flag))) == flag
+    assert _numeric_event("ColabQualityCheck", json.dumps(dict(flag, condition="end_past_audio"))) is None
+
+
+@pytest.mark.parametrize("residue,expected", [
+    ("runtime_files", "OFFICIAL_COLAB_UPLOAD_FAILED"),     # goes with the owned Runtime
+    ("inference_failed", "OFFICIAL_COLAB_CLEANUP_REQUIRED"),  # local/kernel residue stays a cleanup failure
+])
+def test_296_only_runtime_file_residue_keeps_the_upload_message(residue, expected):
+    from src.services.colab_full_file_pipeline import PipelineCleanup, PipelineReport
+    from src.services.colab_jupyter_files import CleanupReport
+    uploads = CleanupReport(deleted_paths=(), failed_paths=(), run_dir_deleted=False, cleanup_required=True,
+                            error_code=None, skipped_paths=(("sorigul-transfer/x/chunk-00000.mp3", "STATE_UNCERTAIN"),))
+    cleanup = PipelineCleanup(uploads=uploads, inference_failed=residue == "inference_failed")
+    report = PipelineReport("FAILED", "STATE_UNCERTAIN", ("CLEANUP_REQUIRED", "REMOTE_STATE_UNCERTAIN"), (), False,
+                            cleanup, {"stage": "upload", "failure": "CONNECTION"})
+    from src.services.colab_full_file_pipeline import PipelineError
+    error = OfficialColabJobEngine._normalize(PipelineError("CLEANUP_REQUIRED", "CLEANUP_REQUIRED"), report)
+    assert error.code == expected
+    if residue == "runtime_files":
+        assert error.user_message.startswith("음성 조각을 Colab으로 올리는 중 연결이 끊겨")
+        assert not error.cleanup_required
+    else:
+        assert error.cleanup_required and "정리가 확인되지" in error.user_message
+
+
+@pytest.mark.parametrize("facts,code,expected", [
+    ({"failure": "HTTP_STATUS", "http_status": 502}, "STATE_UNCERTAIN", "서버가 오류 응답을 보내"),
+    ({"failure": "HTTP_STATUS", "http_status": 200}, "REMOTE_EXISTS", "올렸는지 확인할 수 없어"),
+    ({"failure": "RESPONSE_UNREADABLE", "http_status": 0}, "STATE_UNCERTAIN", "올렸는지 확인할 수 없어"),
+    ({"failure": "NONE", "http_status": 0}, "LOCAL_FILE_CHANGED", None),   # not a request failure
+    ({}, "CHUNK_CHANGED", None),                                            # input check after upload
+])
+def test_296_upload_message_only_for_failed_requests(facts, code, expected):
+    from src.services.colab_full_file_pipeline import PipelineCleanup, PipelineError, PipelineReport
+    signal = "INPUT_INVALID" if code in ("LOCAL_FILE_CHANGED", "CHUNK_CHANGED") else "REMOTE_STATE_UNCERTAIN"
+    report = PipelineReport("FAILED", code, (signal,), (), False, PipelineCleanup(), {"stage": "upload", **facts})
+    error = OfficialColabJobEngine._normalize(PipelineError(code, signal), report)
+    if expected is None:
+        assert error.code == "OFFICIAL_COLAB_INPUT_INVALID"
+    else:
+        assert error.code == "OFFICIAL_COLAB_UPLOAD_FAILED" and expected in error.user_message
+        assert error.user_message.endswith(" 완료된 조각은 보관되어 있습니다.")

@@ -1060,3 +1060,111 @@ def test_232_retry_and_duplicate_bypass_blocked_after_conflict(server, tmp_path)
     assert transfer._delete_owned(remote(0)) is Code.NOT_OWNED
     assert transfer._delete_owned(RUN_DIR) is Code.NOT_OWNED
     assert deletes(server) == []
+
+
+# #296 failed-request facts -------------------------------------------------
+
+def clock(step=1.5):
+    """Each monotonic() read advances by `step` s: one request = `step` s."""
+    value = {"t": 100.0}
+
+    def read():
+        value["t"] += step
+        return value["t"]
+    return read
+
+
+@pytest.mark.parametrize("client_code,failure", [
+    (JupyterCode.NETWORK_TIMEOUT, "TIMEOUT"),
+    (JupyterCode.CONNECTION_REJECTED, "CONNECTION"),
+    (JupyterCode.TRANSPORT_FAILED, "TRANSPORT"),
+    (JupyterCode.STATE_UNCERTAIN, "RESPONSE_UNREADABLE"),
+])
+def test_296_failed_put_records_request_kind_and_elapsed(server, tmp_path, client_code, failure):
+    def lose(method, path, body, n):
+        if method == "PUT" and body.get("chunk") == 2:
+            raise JupyterClientError(client_code)
+    server.hooks.append(lose)
+    transfer = make(server, monotonic=clock(1.5))
+    transfer.prepare()
+    record = transfer.upload(0, audio(tmp_path, size=CHUNK * 3))
+    assert record.status is Status.STATE_UNCERTAIN and record.error_code is Code.STATE_UNCERTAIN
+    assert (record.failed_request, record.chunks_total, record.chunks_acknowledged) == (2, 3, 1)
+    assert record.failure.value == failure and record.http_status is None
+    assert record.request_elapsed_ms == 1500
+    assert record.ownership is Own.OWNED and record.remote_may_exist and not record.all_chunks_sent
+    assert not record.reconciled
+
+
+def test_296_unexpected_transport_exception_is_transport(server, tmp_path):
+    def boom(method, path, body, n):
+        if method == "PUT" and path == remote(0):
+            raise RuntimeError("raw transport detail https://runtime.example.invalid token")
+    server.hooks.append(boom)
+    transfer = make(server, monotonic=clock())
+    transfer.prepare()
+    record = transfer.upload(0, audio(tmp_path))
+    assert record.failure.value == "TRANSPORT" and record.failed_request == 1
+    assert record.ownership is Own.UNCERTAIN and record.status is Status.STATE_UNCERTAIN
+
+
+@pytest.mark.parametrize("chunk,status,expected", [
+    (-1, 502, Status.STATE_UNCERTAIN),   # 5xx: outcome unknown
+    (2, 400, Status.FAILED),             # 4xx: chunk not applied
+])
+def test_296_http_status_reply_is_recorded(server, tmp_path, chunk, status, expected):
+    server.hooks.append(lambda m, p, b, n: (status, None) if m == "PUT" and b.get("chunk") == chunk else None)
+    transfer = make(server, monotonic=clock(2.0))
+    transfer.prepare()
+    record = transfer.upload(0, audio(tmp_path, size=CHUNK * 3))
+    assert record.status is expected
+    assert record.failure.value == "HTTP_STATUS" and record.http_status == status
+    assert record.failed_request == (3 if chunk == -1 else 2) and record.request_elapsed_ms == 2000
+
+
+def test_296_invalid_final_model_is_response_invalid(server, tmp_path):
+    def wrong(method, path, body, n):
+        if method == "PUT" and body.get("chunk") == -1:
+            server.files[path] += base64.b64decode(body["content"])
+            return 200, {"path": "elsewhere", "type": "file"}
+    server.hooks.append(wrong)
+    transfer = make(server, monotonic=clock())
+    transfer.prepare()
+    record = transfer.upload(0, audio(tmp_path, size=CHUNK + 5))
+    assert record.status is Status.STATE_UNCERTAIN and record.all_chunks_sent
+    assert (record.failure.value, record.http_status, record.failed_request) == ("RESPONSE_INVALID", 200, 2)
+
+
+def test_296_preflight_get_failure_is_request_zero(server, tmp_path):
+    server.hooks.append(lambda m, p, b, n: (_ for _ in ()).throw(timeout_error())
+                        if m == "GET" and p == remote(0) else None)
+    transfer = make(server, monotonic=clock())
+    transfer.prepare()
+    record = transfer.upload(0, audio(tmp_path))
+    assert record.status is Status.FAILED and not record.remote_may_exist
+    assert (record.failed_request, record.failure.value) == (0, "TIMEOUT")
+
+
+def test_296_success_and_local_failures_carry_no_request_facts(server, tmp_path):
+    transfer = make(server, monotonic=clock())
+    transfer.prepare()
+    ok = transfer.upload(0, audio(tmp_path, size=CHUNK * 2))
+    assert ok.status is Status.VERIFIED
+    assert (ok.failed_request, ok.failure, ok.http_status, ok.request_elapsed_ms) == (None, None, None, None)
+    bad = transfer.upload(1, tmp_path / "missing.mp3")
+    assert bad.error_code is Code.LOCAL_FILE_INVALID and bad.failed_request is None and bad.failure is None
+
+
+def test_296_reconcile_keeps_failure_facts_and_marks_check(server, tmp_path):
+    def lose(method, path, body, n):
+        if method == "PUT" and body.get("chunk") == -1:
+            server.files[path] += base64.b64decode(body["content"])
+            raise timeout_error()
+    server.hooks.append(lose)
+    transfer = make(server, monotonic=clock())
+    transfer.prepare()
+    record = transfer.upload(0, audio(tmp_path, size=CHUNK + 10))
+    server.hooks.clear()
+    promoted = transfer.reconcile(0)
+    assert promoted.status is Status.VERIFIED and promoted.reconciled
+    assert (promoted.failed_request, promoted.failure.value) == (record.failed_request, "TIMEOUT")
