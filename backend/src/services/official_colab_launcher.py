@@ -33,7 +33,9 @@ from src.services.colab_full_file_pipeline import ColabFullFilePipeline
 from src.services.colab_launch_preflight import (
     CheckStatus, LaunchApproval, T4Status, TierStatus, run_launch_preflight,
 )
-from src.services.colab_runtime_client import ColabRuntimeClient, RuntimeClientError, RuntimeErrorCode
+from src.services.colab_runtime_client import (
+    PRODUCT_READ_RETRY_DELAYS, ColabRuntimeClient, RuntimeClientError, RuntimeErrorCode,
+)
 from src.services.colab_runtime_ownership import OwnershipState, OwnershipStore, RuntimeOwnership
 
 
@@ -155,7 +157,8 @@ class ProductLaunchAuthorizer:
 
 
 def default_ownership_factory(store, credentials):
-    client = ColabRuntimeClient(credentials.access_token, account_verifier=GoogleAccountVerifier())
+    client = ColabRuntimeClient(credentials.access_token, account_verifier=GoogleAccountVerifier(),
+                                read_retry_delays=PRODUCT_READ_RETRY_DELAYS)
     return RuntimeOwnership(store, client)
 
 
@@ -307,6 +310,32 @@ class OfficialColabLauncher:
         return {"state": "BLOCKED" if reasons else "READY", "available": not reasons,
                 "reasons": status_reasons(reasons)}
 
+    def _settle_prior_attempts(self, sources):
+        """Before any Runtime exists (#302): every owned Runtime is CLEANED (the
+        caller checked), so a file checkpoint still left ACTIVE/STATE_UNCERTAIN/
+        CLEANUP_REQUIRED by an earlier failed run is settled to FAILED by the
+        existing maintenance step -- no app restart needed. A checkpoint whose
+        pipeline lock is held, or that cannot be read or settled, blocks this
+        launch here, instead of after a new Runtime was created."""
+        from src.services.colab_full_file_pipeline import ColabFullFilePipeline, checkpoint_path
+        from src.services.colab_maintenance import UNSETTLED, settle_file_checkpoints
+        try:
+            settle_file_checkpoints(self._cache_root, self._store, job_active=lambda: False)
+        except Exception:
+            pass  # judged per file below
+        for source in sources or ():
+            if not Path(source).is_file():
+                continue  # the runner reports a missing source itself
+            try:
+                path = checkpoint_path(self._cache_root, Path(source).resolve(strict=True))
+                status = ColabFullFilePipeline._prior_status(path)
+            except Exception:
+                status = "INVALID"
+            if status in UNSETTLED or status == "INVALID":
+                raise _error("PRIOR_EXECUTION_UNRESOLVED",
+                             "이 파일의 이전 Colab 작업 정리를 확인하고 있습니다. 잠시 후 다시 시도해 주세요.",
+                             local=False)
+
     def _unresolved(self):
         try:
             self._on_unresolved()
@@ -340,6 +369,7 @@ class OfficialColabLauncher:
                          category=ErrorCategory.AUTHENTICATION)
         if self._ownership_unresolved():
             raise _error("OWNERSHIP_UNRESOLVED", "이전 원격 작업의 정리 여부를 먼저 확인해 주세요.", local=False)
+        self._settle_prior_attempts(sources)
 
         result = run_launch_preflight(
             credentials.access_token, network_approved=True,

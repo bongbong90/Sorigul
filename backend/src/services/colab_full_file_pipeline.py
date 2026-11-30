@@ -100,6 +100,12 @@ class PipelineError(EngineError):
         self.local_fallback_allowed = bool(report and report.local_selection_possible)
 
 
+def checkpoint_path(cache_root, source):
+    """The per-file attempt checkpoint for a resolved source path."""
+    identity = hashlib.sha256(str(source).casefold().encode("utf-8")).hexdigest()
+    return Path(cache_root) / ".pipeline-locks" / identity / "attempt.json"
+
+
 class _BoundRuntime:
     """Account/record/Runtime checks remain inside the existing store transaction.
 
@@ -242,9 +248,8 @@ class ColabFullFilePipeline:
         }, sort_keys=True).encode()).hexdigest()
 
     def _lock_paths(self, source):
-        identity = hashlib.sha256(str(source).casefold().encode("utf-8")).hexdigest()
-        directory = self.cache.root / ".pipeline-locks" / identity
-        return directory, directory / "attempt.json"
+        path = checkpoint_path(self.cache.root, source)
+        return path.parent, path
 
     # --- raw responses (#290) ------------------------------------------------
     # The client-verified worker response is stored before any policy runs, so
@@ -582,6 +587,9 @@ class ColabFullFilePipeline:
             checkpoint_started = True
             fingerprint = (_sha256(source), source.stat().st_size, source.stat().st_mtime_ns)
             if offline_account is None:
+                set_retry_abort = getattr(self.ownership.client, "set_retry_abort", None)
+                if callable(set_retry_abort):
+                    set_retry_abort(requested)  # a stop ends bounded read re-checks (#303)
                 bound = _BoundRuntime(self.ownership)
                 runtime = bound.get_owned_runtime()
                 self.ownership.client.get_subscription()  # FREE is not proof of zero paid-CU usage
@@ -737,6 +745,8 @@ class ColabFullFilePipeline:
                 error = PipelineError("CHUNK_RESULT_INVALID", "RESULT_INVALID")
                 diagnostic = {**exc.facts, "condition": str(exc)}
             signals.add(self._signal(error))
+            if diagnostic is None and getattr(exc, "facts", None):
+                diagnostic = dict(exc.facts)  # e.g. account_check / runtime_get (#303)
             if diagnostic is None and inference is not None:
                 diagnostic = getattr(inference, "last_diagnostic", None)
             frame = exc.__traceback__

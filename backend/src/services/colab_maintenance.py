@@ -53,10 +53,11 @@ def recover_owned_runtimes(colab_auth, store, *, client_factory=None):
         return False
     if client_factory is None:
         from src.services.colab_account_verifier import GoogleAccountVerifier
-        from src.services.colab_runtime_client import ColabRuntimeClient
+        from src.services.colab_runtime_client import PRODUCT_READ_RETRY_DELAYS, ColabRuntimeClient
 
         def client_factory(token):
-            return ColabRuntimeClient(token, account_verifier=GoogleAccountVerifier())
+            return ColabRuntimeClient(token, account_verifier=GoogleAccountVerifier(),
+                                      read_retry_delays=PRODUCT_READ_RETRY_DELAYS)
     for record in pending:
         client = client_factory(credentials.access_token)
         try:

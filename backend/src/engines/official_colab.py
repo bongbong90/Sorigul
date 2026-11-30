@@ -30,7 +30,13 @@ def _record_failure(report, error, event_callback):
                                     # upload request facts (#296): numbers, fixed enums, one bool
                                     "request", "requests_total", "acknowledged", "elapsed_ms",
                                     "http_status", "failure", "ownership", "remote_may_exist",
-                                    "reconcile", "verification") if k in facts}
+                                    "reconcile", "verification",
+                                    # communication step facts (#302/#303): fixed enums,
+                                    # counts and booleans
+                                    "step", "action", "retries", "sent", "reply", "idle") if k in facts}
+    cleanup = getattr(report, "cleanup", None)
+    if cleanup is not None and hasattr(cleanup, "cleanup_required"):
+        detail["cleanup_required"] = bool(cleanup.cleanup_required)
     detail["code"] = getattr(report, "error_code", None) or getattr(error, "code", "PIPELINE_FAILED")
     detail.setdefault("stage", "pipeline")
     detail.setdefault("condition", detail["code"])
@@ -186,7 +192,9 @@ class OfficialColabJobEngine:
                 "이 파일의 이전 Colab 작업 정리를 확인하고 있습니다. 잠시 후 다시 시도해 주세요.",
                 local_selection_possible=local)
         facts = (report.diagnostic or {}) if stage == "upload" else {}
-        failure = facts.get("failure")
+        # Upload request facts carry no "step"; an account/runtime check that
+        # failed before an upload (#303) keeps its own message below.
+        failure = facts.get("failure") if "step" not in facts else None
         if failure not in (None, "NONE") and not signals & {"AUTH_ACCESS_REQUIRED", "POLICY_USAGE_LIMIT"}:
             # Only a failed upload request (_upload_diagnostic) reaches here; other
             # upload-stage errors (local file change, ownership) keep their branch.

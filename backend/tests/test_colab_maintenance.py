@@ -222,5 +222,6 @@ def test_job_and_rotating_log_only_store_failure_facts(tmp_path, monkeypatch):
     message = (logs / "core.log").read_text().strip()
     assert (logs / "core.log.1").is_file()
     assert events == [("error", "ColabDiagnostic", message)]
-    assert json.loads(message) == {k: v for k, v in dict(diagnostic, code="X").items()
-                                   if k not in ("message", "runtime")}
+    # cleanup_required: the run's own remote cleanup verdict (#302/#303)
+    assert json.loads(message) == {**{k: v for k, v in dict(diagnostic, code="X").items()
+                                      if k not in ("message", "runtime")}, "cleanup_required": False}

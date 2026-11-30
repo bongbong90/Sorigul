@@ -255,6 +255,8 @@ class ColabJupyterInference:
         self._provision_actions = set()
         self._provision_action = None
         self._require_cuda = False
+        # Last preparation sub-step reached and its transport facts (#302).
+        self._step, self._failure, self._retries = None, None, 0
 
     def install_connection(self, info):
         """Forward a reissued proxy token to this run's Jupyter client, if any."""
@@ -391,28 +393,82 @@ class ColabJupyterInference:
         client = self._client
         if client._kernel_id is not None:
             return
+        self._step = "jupyter_ready"
         self._await_jupyter_ready(client)
         self._check_cancel()
+        # Never re-sent: a lost reply may still have created a kernel.
+        self._step = "kernel_create"
         client._unknown_kernel = True
         status, model = client._http("POST", "/api/kernels", {"name": "python3"},
                                      timeout=max(self._connect_timeout, self.KERNEL_CREATE_TIMEOUT))
         if status != 201:
+            self._failure = ("HTTP_STATUS", status if type(status) is int else 0)
             if status in (400, 401, 403, 404, 405, 429):
                 client._unknown_kernel = False
             self._check_http_status(status)
             raise InferenceError(InferenceCode.KERNEL_CREATE_FAILED)
         kernel = model.get("id") if isinstance(model, dict) else None
         if not isinstance(kernel, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", kernel):
+            self._failure = ("INVALID_RESPONSE", status)
             raise InferenceError(InferenceCode.STATE_UNCERTAIN)
         client._kernel_id, client._unknown_kernel = kernel, False
-        client._fresh()
-        self._check_cancel()
-        ws_url = ("wss://" + client._base_url[len("https://"):] +
-                  f"/api/kernels/{kernel}/channels?" +
-                  urlencode({"session_id": self._session_id, "token": client._info.token}))
-        client._ws = client._ws_connect(
-            ws_url, {"X-Colab-Runtime-Proxy-Token": client._info.token},
-            min(self._connect_timeout, self._cleanup_timeout))
+        self._connect_kernel_ws(client, kernel)
+
+    WS_RETRY_DELAYS = (1.0, 2.0)
+
+    def _step_facts(self, exc, action, started):
+        """Fixed enums, numbers and booleans only: no URL, token, message or text."""
+        failure, status = self._failure or (None, 0)
+        if failure is None:
+            if isinstance(exc, TimeoutError):
+                failure = "TIMEOUT"
+            elif isinstance(exc, JupyterClientError):
+                failure = {JupyterCode.NETWORK_TIMEOUT: "TIMEOUT", JupyterCode.CONNECTION_REJECTED: "CONNECTION",
+                           JupyterCode.TRANSPORT_FAILED: "CONNECTION",
+                           JupyterCode.AUTH_REJECTED: "REJECTED"}.get(exc.code, exc.code.value)
+            elif isinstance(exc, InferenceError):
+                failure = exc.code.value
+            else:
+                facts = getattr(exc, "facts", None)
+                if isinstance(facts, dict) and facts.get("failure"):
+                    failure, status = facts["failure"], facts.get("http_status", 0)
+                else:
+                    code = getattr(exc, "code", None)
+                    failure = getattr(code, "value", None) or "UNEXPECTED"
+        return {"stage": "preparation", "step": self._step or "start", "action": action,
+                "failure": failure, "http_status": status if type(status) is int else 0,
+                "retries": self._retries, "sent": self._sent, "reply": self._reply, "idle": self._idle,
+                "elapsed_ms": int((self._clock() - started) * 1000)}
+
+    def _connect_kernel_ws(self, client, kernel):
+        """The owned kernel exists and nothing has been sent to it: a failed
+        WebSocket handshake executes nothing, so it may be tried again at most
+        twice (#302). 401/403 is a rejection, never retried. Exhaustion is a
+        connection failure, not an uncertain remote state."""
+        self._step = "ws_connect"
+        for attempt in range(len(self.WS_RETRY_DELAYS) + 1):
+            self._retries = attempt
+            client._fresh()
+            self._check_cancel()
+            ws_url = ("wss://" + client._base_url[len("https://"):] +
+                      f"/api/kernels/{kernel}/channels?" +
+                      urlencode({"session_id": self._session_id, "token": client._info.token}))
+            try:
+                client._ws = client._ws_connect(
+                    ws_url, {"X-Colab-Runtime-Proxy-Token": client._info.token},
+                    min(self._connect_timeout, self._cleanup_timeout))
+                return
+            except Exception as exc:
+                response = getattr(exc, "response", None)
+                status = getattr(response, "status_code", None)
+                status = status if type(status) is int else 0
+                self._failure = ("TIMEOUT" if isinstance(exc, TimeoutError)
+                                 else "HTTP_STATUS" if status else "CONNECTION", status)
+            if self._failure[1] in (401, 403):
+                raise InferenceError(InferenceCode.AUTH_REJECTED)
+            if attempt == len(self.WS_RETRY_DELAYS):
+                raise InferenceError(InferenceCode.CONNECTION_FAILED)
+            self._sleep(self.WS_RETRY_DELAYS[attempt])
 
     def _execute(self, code, *, preparation=False):
         self._check_cancel()
@@ -427,6 +483,7 @@ class ColabJupyterInference:
                         "allow_stdin": False, "stop_on_error": True,
                         "user_expressions": {"receipt": "__import__('json').dumps(_sorigul_receipt)"}},
         }
+        self._step = "execute"
         self._sent = True
         self._output_uncertain = not preparation
         self._client._ws.send(json.dumps(message))
@@ -447,6 +504,9 @@ class ColabJupyterInference:
             self._provision_actions.add(action)
             self._provision_action = action
             self._sent = self._reply = self._idle = False
+            self.last_diagnostic = None
+            self._step, self._failure, self._retries = "runtime_check", None, 0
+            started = self._clock()
             try:
                 self._check_cancel()
                 owned = self._runtime.get_owned_runtime()
@@ -467,12 +527,25 @@ class ColabJupyterInference:
                 self._require_cuda = True
                 return dict(self._provision_receipt)
             except Exception as exc:
-                self.provisioning_uncertain = bool(
+                uncertain = bool(
                     self._client and self._client._unknown_kernel
                     or self._sent and not (self._reply and self._idle))
-                code = exc.code if isinstance(exc, InferenceError) else InferenceCode.STATE_UNCERTAIN
-                if self.provisioning_uncertain:
-                    code = InferenceCode.STATE_UNCERTAIN
+                self.provisioning_uncertain = uncertain
+                if self.last_diagnostic is None:  # a worker-reported cause wins
+                    self.last_diagnostic = self._step_facts(exc, action, started)
+                if uncertain:
+                    raise InferenceError(InferenceCode.STATE_UNCERTAIN) from None
+                if isinstance(exc, InferenceError):
+                    raise InferenceError(exc.code) from None
+                if hasattr(exc, "code") and not isinstance(exc, JupyterClientError):
+                    # Runtime/account checks (RuntimeClientError, pipeline binding
+                    # errors) keep their own class: an account that changed or was
+                    # rejected is never relabelled as a remote-state doubt (#303).
+                    raise
+                code = (InferenceCode.AUTH_REJECTED if isinstance(exc, JupyterClientError)
+                        and exc.code is JupyterCode.AUTH_REJECTED else InferenceCode.CONNECTION_FAILED)
+                # Nothing was sent and no kernel is unknown: a transport failure
+                # here is a connection failure, not an uncertain state (#302).
                 raise InferenceError(code) from None
             finally:
                 self._provision_action = None
@@ -488,6 +561,11 @@ class ColabJupyterInference:
             if not self._reuse_kernel or self._prepared or self._attempted or self._closed:
                 raise InferenceError(InferenceCode.DUPLICATE_EXECUTION)
             self._prepared = True
+            # This command's own send/reply state, not a previous provisioning step's.
+            self._sent = self._reply = self._idle = False
+            self.last_diagnostic = None
+            self._step, self._failure, self._retries = "runtime_check", None, 0
+            started = self._clock()
             try:
                 self._check_cancel()
                 owned = self._runtime.get_owned_runtime()
@@ -508,9 +586,14 @@ class ColabJupyterInference:
                     raise InferenceError(InferenceCode.GPU_UNAVAILABLE)
                 return dict(self._readiness)
             except Exception as exc:
+                if self.last_diagnostic is None:
+                    self.last_diagnostic = self._step_facts(exc, "PREPARE", started)
                 self.cleanup()
                 if isinstance(exc, InferenceError):
                     raise InferenceError(exc.code) from None
+                if (not self._sent and hasattr(exc, "code")
+                        and not isinstance(exc, JupyterClientError)):
+                    raise  # runtime/account check keeps its class (#303)
                 raise InferenceError(InferenceCode.STATE_UNCERTAIN if self._sent
                                      else InferenceCode.CONNECTION_FAILED) from None
             finally:
