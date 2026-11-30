@@ -8,7 +8,7 @@ Sorigul은 greenfield architecture를 사용하되 Legacy ACTIVE 사용자 기�
 
 현재 단계:
 
-**Personal Study Use Completion — Full Legacy Parity Remediation / Installed Validation**
+**운영 단계 — 실사용 기준 버전 `6b3dccf` (2026-11-30)** (이전 단계: Personal Study Use Completion — Full Legacy Parity Remediation / Installed Validation)
 
 관련 공식 문서:
 
@@ -17,6 +17,10 @@ Sorigul은 greenfield architecture를 사용하되 Legacy ACTIVE 사용자 기�
 - [Development Rules](docs/project/DEVELOPMENT_RULES.md)
 - [Roadmap](docs/project/ROADMAP.md)
 - [Documentation index](docs/README.md)
+
+## 운영 단계 (2026-11-30)
+
+설치본 `6b3dccf`를 실제 공인중개사 강의 전사의 실사용 기준 버전으로 유지한다. 실제 강의 전체의 공식 Colab 전사와 Google Drive 자동 업로드를 확인했다. 기준 버전 정보, 실행 근거, 남은 운영상 제약(무료 GPU 할당 #299, SHA-256 업로드 복구 실환경 검증 #298)은 [Current Release Status](docs/release/CURRENT_RELEASE_STATUS.md)의 2026-11-30 절을 따른다. 아래 Phase 20/19 절과 #113 절은 이전 단계의 기록이다.
 
 ## Current PHASE 20 → PHASE 19 handoff (2026-11-15)
 
