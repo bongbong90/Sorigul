@@ -648,6 +648,9 @@ class ColabFullFilePipeline:
                 token.raise_if_requested()
                 for attempt in range(2):
                     token.raise_if_requested()
+                    # Uncertainty from any other source (provisioning, an earlier
+                    # attempt) must survive a recovery of this upload.
+                    uncertain_before = "REMOTE_STATE_UNCERTAIN" in signals
                     upload = transfer.upload(chunk.index, chunk.path)
                     if upload.status is TransferStatus.STATE_UNCERTAIN:
                         signals.add("REMOTE_STATE_UNCERTAIN")
@@ -667,6 +670,8 @@ class ColabFullFilePipeline:
                     failed = upload
                     upload = transfer.reconcile(chunk.index)
                     if upload.status is TransferStatus.VERIFIED:
+                        if not uncertain_before:
+                            signals.discard("REMOTE_STATE_UNCERTAIN")  # only this upload's doubt
                         event_callback("warning", "ColabUploadRecovered", json.dumps(
                             {"chunk": chunk.index, **self._upload_facts(failed)}, sort_keys=True))
                 if (upload.ownership is not RemoteOwnership.OWNED or not upload.completed

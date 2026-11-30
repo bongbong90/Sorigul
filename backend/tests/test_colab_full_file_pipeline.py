@@ -1191,3 +1191,55 @@ def test_296_unproven_or_partial_upload_is_never_reconciled(setup, monkeypatch, 
     hashed = [c for c in setup.server.contents.calls if c[0] == "GET" and "hash=1" in c[2]
               and c[1].endswith("chunk-00001.mp3")]
     assert hashed == [] and len(setup.ml.decodes) == 1
+
+
+def checkpoint_status(pipeline, setup):
+    path = pipeline._lock_paths(setup.source.resolve())[1]
+    return json.loads(path.read_text(encoding="utf-8"))["status"]
+
+
+def test_296_recovered_upload_clears_only_its_own_uncertainty(setup, monkeypatch):
+    # A recovered upload must not leave the run STATE_UNCERTAIN: the checkpoint
+    # is COMPLETED, the cache is released after the bundle, remote files and the
+    # kernel are cleaned, and the next run on the same file is not blocked.
+    pipeline = split_uploads(setup, monkeypatch)
+    lose_reply(setup, 1, -1)
+    result, error, events = collect(setup, pipeline)
+    assert error is None and result.text == "한국어 조각 0\n한국어 조각 1"
+    report = pipeline.last_report
+    assert [e for e in events if e[1] == "ColabUploadRecovered"]
+    assert report.status == "COMPLETED" and report.error_code is None
+    assert "REMOTE_STATE_UNCERTAIN" not in report.signals
+    assert not report.cleanup.cleanup_required
+    assert {Path(p).name for p in report.cleanup.uploads.deleted_paths} >= {"chunk-00000.mp3", "chunk-00001.mp3"}
+    assert setup.server.calls.count(("DELETE", "/api/kernels/owned-kernel")) == 1
+    assert checkpoint_status(pipeline, setup) == "COMPLETED"
+    file_dir = setup.cache._file_dir(setup.source)
+    assert pipeline.release_cache(setup.source) is True and not file_dir.exists()
+    again = run(setup, setup.pipeline())
+    assert again.text == result.text and checkpoint_status(pipeline, setup) == "COMPLETED"
+
+
+def test_296_recovery_keeps_uncertainty_from_another_cause(setup, monkeypatch):
+    # Chunk 0's execution lost its idle message (a separate, unresolved doubt);
+    # recovering chunk 1's upload must not erase it.
+    import dataclasses
+    pipeline = split_uploads(setup, monkeypatch)
+    lose_reply(setup, 1, -1)
+    make_inference = pipeline._inference_factory
+
+    def inference_factory(*args, **kwargs):
+        inference = make_inference(*args, **kwargs)
+        original = inference.run
+
+        def run_chunk(index):
+            report = original(index)
+            return dataclasses.replace(report, iopub_idle_received=False) if index == 0 else report
+        inference.run = run_chunk
+        return inference
+    pipeline._inference_factory = inference_factory
+    result, error, events = collect(setup, pipeline)
+    assert [e for e in events if e[1] == "ColabUploadRecovered"]
+    assert "REMOTE_STATE_UNCERTAIN" in pipeline.last_report.signals
+    assert checkpoint_status(pipeline, setup) == "STATE_UNCERTAIN"
+    assert pipeline.release_cache(setup.source) is False
