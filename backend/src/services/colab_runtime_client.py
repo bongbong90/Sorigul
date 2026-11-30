@@ -53,6 +53,11 @@ class RuntimeErrorCode(str, Enum):
     CREATE_WAIT_CANCELLED = "COLAB_GPU_ALLOCATION_WAIT_CANCELLED"
 
 
+# UserInfo failure kinds that say nothing about the account (#303).
+_TRANSIENT_VERIFY = frozenset({"TIMEOUT", "CONNECTION", "HTTP_STATUS"})
+PRODUCT_READ_RETRY_DELAYS = (1.0, 2.0)  # at most two extra checks, ~3 s waiting
+
+
 class RuntimeClientError(Exception):
     """Safe to log: no remote message, URL, token or arbitrary ErrorInfo text.
 
@@ -61,9 +66,11 @@ class RuntimeClientError(Exception):
     """
 
     def __init__(self, code: RuntimeErrorCode, *, cause_code=None, http_status=None,
-                 cleanup_required=False):
+                 cleanup_required=False, facts=None):
         super().__init__(code.value)
         self.code = code
+        # Fixed-kind diagnostic facts only (step, failure kind, status, counts).
+        self.facts = dict(facts or {})
         self.cause_code = cause_code
         self.http_status = http_status
         self.cleanup_required = cleanup_required
@@ -104,7 +111,8 @@ class ColabRuntimeClient:
                  sleep: Callable[[float], None] = time.sleep,
                  account_verifier: Callable[[str], str | None] | None = None,
                  create_wait_seconds=300.0, create_poll_interval_seconds=2.0,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 read_retry_delays=()):
         if not isinstance(access_token, str) or not access_token.strip() or any(
             ord(char) < 33 or ord(char) > 126 for char in access_token
         ):
@@ -115,6 +123,16 @@ class ColabRuntimeClient:
                 or not math.isfinite(create_wait_seconds) or not 0 < create_wait_seconds <= 600
                 or not math.isfinite(create_poll_interval_seconds) or create_poll_interval_seconds <= 0):
             raise ValueError("Invalid bounded request/poll configuration")
+        read_retry_delays = tuple(read_retry_delays)
+        if len(read_retry_delays) > 2 or any(
+                isinstance(d, bool) or not isinstance(d, (int, float)) or not math.isfinite(d)
+                or not 0 <= d <= 5 for d in read_retry_delays):
+            raise ValueError("Invalid read retry delays")
+        # Extra checks after a TRANSIENT failure of a read that changes nothing
+        # remotely: the UserInfo account check and runtimes.get (#303). Off
+        # unless the product factory opts in; a rejection is never retried.
+        self._read_retry_delays = read_retry_delays
+        self._retry_abort = None
         self._http = httpx.Client(
             headers={"Authorization": f"Bearer {access_token}"},
             transport=transport, timeout=timeout_seconds, follow_redirects=False,
@@ -165,16 +183,53 @@ class ColabRuntimeClient:
         supplied by default; a user-entered account label is not verification.
         This method does not implement an OAuth flow or call Google itself.
         """
-        binding = None
-        if self._account_verifier is not None:
-            try:
-                binding = self._account_verifier(self._http.headers["Authorization"][7:])
-            except Exception:
-                pass
+        started, retries = self._clock(), 0
+        while True:
+            binding, failure, status = self._verify_once()
+            if failure is None:
+                return binding
+            if failure in _TRANSIENT_VERIFY and self._may_retry(retries):
+                self._sleep(self._read_retry_delays[retries])
+                retries += 1
+                continue
+            facts = {"step": "account_check", "failure": failure, "http_status": status or 0,
+                     "retries": retries, "elapsed_ms": int((self._clock() - started) * 1000)}
+            # A transient failure stays a network error: the account was not
+            # rejected, but nothing remote may proceed without the check.
+            code = (RuntimeErrorCode.NETWORK_TIMEOUT if failure == "TIMEOUT"
+                    else RuntimeErrorCode.NETWORK_ERROR if failure in _TRANSIENT_VERIFY
+                    else RuntimeErrorCode.PRECONDITION_UNVERIFIED)
+            raise RuntimeClientError(code, http_status=status,
+                                     cleanup_required=self._cleanup_required, facts=facts)
+
+    def _verify_once(self):
+        """(binding, failure kind, http status) for this client's token."""
+        if self._account_verifier is None:
+            return None, "REJECTED", None
+        token = self._http.headers["Authorization"][7:]
+        try:
+            verify = getattr(self._account_verifier, "verify", None)
+            if callable(verify):
+                binding, failure, status = verify(token)
+            else:  # plain callable: binding or None, no failure kind
+                binding, failure, status = self._account_verifier(token), None, None
+        except Exception:
+            return None, "REJECTED", None
         if not isinstance(binding, str) or not re.fullmatch(r"[0-9a-f]{64}", binding):
-            raise RuntimeClientError(RuntimeErrorCode.PRECONDITION_UNVERIFIED,
-                                     cleanup_required=self._cleanup_required)
-        return binding
+            return None, failure or "REJECTED", status
+        return binding, None, status
+
+    def set_retry_abort(self, abort_requested):
+        """A user stop/cancel check consulted before each extra read check."""
+        self._retry_abort = abort_requested
+
+    def _may_retry(self, retries):
+        if retries >= len(self._read_retry_delays):
+            return False
+        try:
+            return not (self._retry_abort is not None and self._retry_abort())
+        except Exception:
+            return False
 
     def _emit_checkpoint(self, phase):
         if self._checkpoint is not None:
@@ -437,7 +492,25 @@ class ColabRuntimeClient:
     def _get_owned_runtime(self):
         if self._runtime_name is None:
             raise RuntimeClientError(RuntimeErrorCode.NOT_OWNED)
-        payload = self._request("GET", "/v1beta/" + self._runtime_name)
+        started, retries = self._clock(), 0
+        while True:
+            try:
+                payload = self._request("GET", "/v1beta/" + self._runtime_name)
+                break
+            except RuntimeClientError as exc:
+                # runtimes.get is read-only: a timeout/5xx/connection failure may
+                # be checked again. Account/auth/ownership results never are.
+                transient = exc.code in (RuntimeErrorCode.NETWORK_TIMEOUT, RuntimeErrorCode.NETWORK_ERROR)
+                if transient and exc.facts.get("step") != "account_check" and self._may_retry(retries):
+                    self._sleep(self._read_retry_delays[retries])
+                    retries += 1
+                    continue
+                if transient and not exc.facts:
+                    exc.facts = {"step": "runtime_get", "http_status": exc.http_status or 0,
+                                 "failure": "TIMEOUT" if exc.code is RuntimeErrorCode.NETWORK_TIMEOUT
+                                 else "HTTP_STATUS" if exc.http_status else "CONNECTION",
+                                 "retries": retries, "elapsed_ms": int((self._clock() - started) * 1000)}
+                raise
         connection = payload.get("connectionInfo")
         try:
             if payload.get("name") != self._runtime_name or payload.get("runtimeSpec") != T4_STANDARD:

@@ -94,8 +94,13 @@ class ColabModelProvisioner:
                 self._state(ProvisionState.READY)
                 return report
             except Exception as exc:
-                code = exc.code if isinstance(exc, InferenceError) else InferenceCode.STATE_UNCERTAIN
                 uncertain = self.inference.provisioning_uncertain
+                if not uncertain and not isinstance(exc, InferenceError) and hasattr(exc, "code"):
+                    # A runtime/account check failed before anything ran remotely:
+                    # keep its own classification (network vs rejected) (#303).
+                    self._state(ProvisionState.FAILED)
+                    raise
+                code = exc.code if isinstance(exc, InferenceError) else InferenceCode.STATE_UNCERTAIN
                 state = (ProvisionState.STATE_UNCERTAIN if uncertain or code is InferenceCode.STATE_UNCERTAIN
                          else ProvisionState.CANCELLED if code is InferenceCode.CANCELLED
                          else ProvisionState.FAILED)
