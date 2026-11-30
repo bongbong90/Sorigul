@@ -11,6 +11,7 @@ import base64
 import json
 import math
 import re
+import ssl
 import threading
 import time
 import uuid
@@ -207,6 +208,33 @@ def sanitize_diagnostic(value, secrets=()):
                 clean_runtime[key] = _diag_text(item, secrets)
     return {**line, "stage": value["stage"], "exception": _diag_text(value["exception"], secrets),
             "message": _diag_text(value["message"], secrets), "runtime": clean_runtime}
+
+
+try:  # handshake reply missing/cut, or the socket closed during the handshake
+    from websockets.exceptions import ConnectionClosed as _WsClosed, InvalidMessage as _WsNoReply
+    _WS_TRANSIENT = (_WsClosed, _WsNoReply)
+except ImportError:  # pragma: no cover - websockets is a pinned dependency
+    _WS_TRANSIENT = ()
+
+
+def _ws_failure(exc):
+    """(kind, http status, transient) of a failed kernel WebSocket handshake.
+
+    Only failures that say nothing about this kernel or account are transient:
+    a timeout, a DNS/TCP/TLS-transport error, a cut handshake, or 5xx/429.
+    401/403, other 4xx, redirects, certificate errors and malformed requests
+    are final."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    status = status if type(status) is int else 0
+    if status:
+        return "HTTP_STATUS", status, status == 429 or 500 <= status <= 599
+    if isinstance(exc, TimeoutError):
+        return "TIMEOUT", 0, True
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return "REJECTED", 0, False
+    if isinstance(exc, OSError) or isinstance(exc, _WS_TRANSIENT):
+        return "CONNECTION", 0, True
+    return "INVALID_RESPONSE", 0, False
 
 
 def _loads(raw):
@@ -428,6 +456,8 @@ class ColabJupyterInference:
                            JupyterCode.AUTH_REJECTED: "REJECTED"}.get(exc.code, exc.code.value)
             elif isinstance(exc, InferenceError):
                 failure = exc.code.value
+            elif isinstance(exc, OSError):
+                failure = "CONNECTION"
             else:
                 facts = getattr(exc, "facts", None)
                 if isinstance(facts, dict) and facts.get("failure"):
@@ -442,9 +472,10 @@ class ColabJupyterInference:
 
     def _connect_kernel_ws(self, client, kernel):
         """The owned kernel exists and nothing has been sent to it: a failed
-        WebSocket handshake executes nothing, so it may be tried again at most
-        twice (#302). 401/403 is a rejection, never retried. Exhaustion is a
-        connection failure, not an uncertain remote state."""
+        WebSocket handshake executes nothing, so a TRANSIENT failure
+        (_ws_failure) may be tried again at most twice (#302). 401/403 is a
+        rejection; other final failures end at once. Neither exhaustion nor a
+        final failure is an uncertain remote state."""
         self._step = "ws_connect"
         for attempt in range(len(self.WS_RETRY_DELAYS) + 1):
             self._retries = attempt
@@ -457,16 +488,15 @@ class ColabJupyterInference:
                 client._ws = client._ws_connect(
                     ws_url, {"X-Colab-Runtime-Proxy-Token": client._info.token},
                     min(self._connect_timeout, self._cleanup_timeout))
-                return
             except Exception as exc:
-                response = getattr(exc, "response", None)
-                status = getattr(response, "status_code", None)
-                status = status if type(status) is int else 0
-                self._failure = ("TIMEOUT" if isinstance(exc, TimeoutError)
-                                 else "HTTP_STATUS" if status else "CONNECTION", status)
-            if self._failure[1] in (401, 403):
+                kind, status, transient = _ws_failure(exc)
+                self._failure = (kind, status)
+            else:
+                self._failure = None  # an earlier failed handshake is not this step's cause
+                return
+            if status in (401, 403):
                 raise InferenceError(InferenceCode.AUTH_REJECTED)
-            if attempt == len(self.WS_RETRY_DELAYS):
+            if not transient or attempt == len(self.WS_RETRY_DELAYS):
                 raise InferenceError(InferenceCode.CONNECTION_FAILED)
             self._sleep(self.WS_RETRY_DELAYS[attempt])
 

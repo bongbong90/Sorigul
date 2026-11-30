@@ -306,7 +306,7 @@ def attempt_status(setup):
 
 
 def test_302_ws_handshake_failure_is_reconnected_before_check(setup, remote, fast_ws):
-    state = flaky_ws(setup, [TimeoutError(), WsFailure()])
+    state = flaky_ws(setup, [TimeoutError(), WsFailure(503)])
     result, error, _ = collect(setup, provisioning(setup))
     assert error is None and result.text == "한국어 조각 0\n한국어 조각 1"
     assert state["calls"] == 3 and actions(setup.server)[0] == "CHECK"
@@ -329,6 +329,53 @@ def test_302_ws_retry_limit_is_connection_failure_not_uncertain(setup, remote, f
     assert attempt_status(setup) == "FAILED"  # a retry is not blocked
     result, error, _ = collect(setup, provisioning(setup))  # the next run needs no restart
     assert error is None and result.text
+
+
+def ws_closed_during_handshake():
+    from websockets.exceptions import InvalidMessage
+    return InvalidMessage("did not receive a valid HTTP response")
+
+
+@pytest.mark.parametrize("failure", [ConnectionResetError(), WsFailure(429), WsFailure(502),
+                                     "handshake_cut"])
+def test_302_only_transient_ws_failures_are_reconnected(setup, remote, fast_ws, failure):
+    failure = ws_closed_during_handshake() if failure == "handshake_cut" else failure
+    state = flaky_ws(setup, [failure])
+    result, error, _ = collect(setup, provisioning(setup))
+    assert error is None and result.text and state["calls"] == 2
+
+
+@pytest.mark.parametrize("failure,kind,status", [
+    (WsFailure(404), "HTTP_STATUS", 404), (WsFailure(400), "HTTP_STATUS", 400),
+    (ValueError("bad uri"), "INVALID_RESPONSE", 0),
+    (__import__("ssl").SSLCertVerificationError("certificate verify failed"), "REJECTED", 0)])
+def test_302_final_ws_failures_are_not_reconnected(setup, remote, fast_ws, failure, kind, status):
+    state = flaky_ws(setup, [failure])
+    pipeline = provisioning(setup)
+    _, error, _ = collect(setup, pipeline)
+    assert state["calls"] == 1 and error.code == "CONNECTION_FAILED"
+    facts = pipeline.last_report.diagnostic
+    assert (facts["step"], facts["failure"], facts["http_status"], facts["retries"]) == ("ws_connect", kind, status, 0)
+    assert "REMOTE_STATE_UNCERTAIN" not in pipeline.last_report.signals and actions(setup.server) == []
+
+
+def test_302_later_failure_after_reconnect_records_its_own_cause(setup, remote, fast_ws):
+    # A handshake timeout is followed by a successful reconnect; the CHECK reply
+    # is then lost. The diagnostic must name the lost reply, not the old timeout.
+    flaky_ws(setup, [TimeoutError()])
+    original_recv = setup.server.ws.recv
+
+    def recv(timeout):
+        if actions(setup.server):
+            raise ConnectionResetError("SECRET_TOKEN lost")
+        return original_recv(timeout)
+    setup.server.ws.recv = recv
+    pipeline = provisioning(setup)
+    _, error, _ = collect(setup, pipeline)
+    assert error.code == "STATE_UNCERTAIN"
+    facts = pipeline.last_report.diagnostic
+    assert (facts["step"], facts["failure"], facts["http_status"]) == ("execute", "CONNECTION", 0)
+    assert facts["sent"] is True and facts["reply"] is False and actions(setup.server) == ["CHECK"]
 
 
 def test_302_ws_rejection_is_not_retried(setup, remote, fast_ws):
