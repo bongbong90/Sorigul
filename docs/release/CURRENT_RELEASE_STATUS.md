@@ -2,6 +2,37 @@
 
 This is the living current release ledger, not a historical validation artifact.
 
+## 2026-11-30 실사용 기준 버전 — 운영 단계 전환
+
+사용자 승인에 따라 아래 설치본을 실제 공인중개사 강의 전사의 **실사용 기준 버전**으로 유지하고 운영 단계로 전환한다. 이 절은 개인 실사용 기준을 기록하며, 아래 `RELEASE READY` 등 공식 릴리스 게이트의 판정을 바꾸지 않는다.
+
+**기준 버전**
+
+| 항목 | 값 |
+|---|---|
+| Source HEAD | `6b3dccff711a921ffb4ab4fb7f4c560d55698316` (main = `integration/study-use-final-candidate`) |
+| 설치 제품 | Sorigul 0.1.0, ProductCode `{BA2F3E14-1A1E-4BBD-B393-25FEC26F2333}`, 2026-11-30 User 계정 설치 |
+| MSI | SHA-256 `d1141927…`, 72,867,840 B |
+| Core sidecar | `sorigul-backend.exe` SHA-256 `8e6343cf…` |
+| Local Runtime v1 | SHA-256 `5afee7fa…`, manifest `source_head` = Source HEAD |
+| 복구 지점 | `%LOCALAPPDATA%\Sorigul\recovery-20261130-194807` (설치 전 사용자 데이터·캐시, 롤백 MSI `cf34c53`, RESTORE.txt) |
+
+**실제 실행 근거 (2026-11-30, job `eb50c371`)**
+
+- 대상: 실제 강의 `기본이론_민법_1주차_1강.mp3` (52분 34초, 300초 청크 11개), 공식 Colab 무료 T4.
+- 재개: 이전 실행의 검증된 청크 0~7을 캐시에서 재사용하고 index 8~10만 GPU 전사했다. 런타임 할당부터 완료까지 약 3분 10초.
+- 결과: 11개 청크 병합 748 세그먼트, 청크 경계 이상 0, 길이 0 행 0. TXT·JSON·SRT 서로 일치.
+- Drive: 선택된 목적지 아래 자동 업로드, 세 파일의 크기와 SHA-256이 로컬과 일치.
+- 종료 상태: checkpoint `COMPLETED`, 결과 저장 후 캐시 해제, 런타임 소유권 기록 CLEANED, Google 활성 런타임 0개.
+- 이로써 #60, #290, #296의 완료 조건(실제 강의 전체 전사와 Drive 자동 업로드 성공)을 충족했다.
+
+**남은 운영상 제약과 후속 항목**
+
+- **무료 GPU 할당 (#299):** 무료 T4 할당이 지연되거나 실패할 수 있다(2026-11-27, 2026-11-30 19:53 실패 / 같은 날 20:12 성공). 실패 시 전사는 시작되지 않고 런타임은 자동 정리되며 캐시는 보존된다. 사용자가 시간대를 바꿔 다시 시작한다. 자동 재시도·추가 런타임·유료 자원·Local 자동 전환은 하지 않는다.
+- **SHA-256 업로드 복구 (#298):** 오프라인 검증 완료(PR #297). 실환경에서는 업로드 오류가 아직 발생하지 않아 **미검증**이다. 실사용 중 자연 발생한 사례로만 확인한다.
+- **환각 의심 문구:** 오디오 끝을 넘어 디코딩된 짧은 문구(예: 청크 5 끝 "시청해주셔서 감사합니다.")는 `ColabQualityCheck`(`text_beyond_audio`) 경고만 남기고 원문을 보존한다. 이 정책을 유지한다.
+- 이 기준 버전에서는 추가 제품 코드 수정, 빌드, 재설치, 인증 변경, 검증 목적의 Colab 런타임 생성을 하지 않는다.
+
 ## Source lineage
 
 - Package A: COMPLETE — prior remote verification recorded
