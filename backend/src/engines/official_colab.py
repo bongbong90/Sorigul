@@ -160,6 +160,12 @@ class OfficialColabJobEngine:
         except Exception:
             return False
 
+    def output_rejected(self, source_path):
+        """The completed run's merged result failed transcription-integrity
+        verification. Chunks that built it are not a valid recovery cache:
+        drop them so a Retry transcribes the file again (P0 2026-12-12)."""
+        return self.output_committed(source_path)
+
     @staticmethod
     def _normalize(error, report):
         signals = set(report.signals) if report is not None else set()

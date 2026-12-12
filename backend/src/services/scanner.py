@@ -5,15 +5,22 @@ from src.domain.models import ScannedFile, BundleStatus
 from src.domain.transcription import EngineError
 from src.services.output_bundle import BundlePaths, OutputBundleValidator
 from src.services.audio_metadata import AudioMetadataService
+from src.services.transcription_integrity import (
+    BundleIntegrityChecker,
+    IntegrityStatus,
+    default_bundle_checker,
+)
 
 class FileScanner:
     def __init__(
         self,
         folder_path: str,
         audio_metadata_service: Optional[AudioMetadataService] = None,
+        integrity_checker: Optional[BundleIntegrityChecker] = None,
     ):
         self.folder_path = Path(folder_path)
         self.audio_metadata_service = audio_metadata_service or AudioMetadataService()
+        self.integrity_checker = integrity_checker
 
     def scan(self) -> list[ScannedFile]:
         if not self.folder_path.exists() or not self.folder_path.is_dir():
@@ -66,4 +73,16 @@ class FileScanner:
         except (OSError, TypeError, ValueError):
             return BundleStatus.INVALID_RESULT
 
-        return BundleStatus.DONE
+        # Well-formed files are not proof of a complete transcription (P0
+        # 2026-12-12): a result that misses speech in its source is never
+        # DONE, so it is neither auto-skipped nor uploaded.
+        checker = self.integrity_checker or default_bundle_checker()
+        try:
+            report = checker.check(mp3_path)
+        except Exception:  # noqa: BLE001 - an unexpected verifier error is not a verdict
+            return BundleStatus.INVALID_RESULT
+        if report.status == IntegrityStatus.VALID:
+            return BundleStatus.DONE
+        if report.status == IntegrityStatus.INCOMPLETE:
+            return BundleStatus.INCOMPLETE
+        return BundleStatus.INVALID_RESULT

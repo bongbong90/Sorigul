@@ -426,6 +426,12 @@ class FakeModel:
         return {"text": "안녕하세요", "segments": []}
 
 
+def _synthetic_decode(path):
+    """Stands in for the worker's verified ffmpeg decode (tested separately in
+    test_transcription_integrity.py); the fake model then receives the path."""
+    return str(path), {"decoded_seconds": 1.25, "header_seconds": None}
+
+
 class FakeWhisper:
     def __init__(self, model, fail_cuda=False):
         self.model = model
@@ -440,6 +446,7 @@ class FakeWhisper:
 
 
 def test_runtime_worker_keeps_cuda_cpu_and_fp16_fallbacks(tmp_path, monkeypatch):
+    monkeypatch.setattr(local_runtime_main, "_load_verified_audio", _synthetic_decode)
     source = tmp_path / "lecture.mp3"
     source.touch()
     output = tmp_path / "output"
@@ -504,6 +511,7 @@ def test_runtime_fp16_retryable_markers(message):
     ),
 )
 def test_runtime_file_errors_are_not_retried_as_fp16(tmp_path, monkeypatch, failure):
+    monkeypatch.setattr(local_runtime_main, "_load_verified_audio", _synthetic_decode)
     source = tmp_path / "lecture.mp3"
     source.touch()
     output = tmp_path / "output"
@@ -626,6 +634,10 @@ class Model:
 
 sys.modules["torch"] = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
 sys.modules["whisper"] = SimpleNamespace(load_model=lambda *args, **kwargs: Model())
+import src.local_runtime_main as worker
+# Synthetic decode, like the synthetic inference above: the model receives the
+# path, and the decoded-length facts are fixed (real decode: integrity tests).
+worker._load_verified_audio = lambda path: (str(path), {"decoded_seconds": 1.25, "header_seconds": None})
 from src.local_runtime_main import main
 raise SystemExit(main())
 ''',

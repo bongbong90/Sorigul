@@ -49,6 +49,7 @@ ENVIRONMENT_AT_MODULE_COLLECTION = {}
 
 def pytest_configure(config):
     global TEST_APP_DATA_ROOT
+    _register_integrity_marker(config)
     if TEST_APP_DATA_ROOT is not None:
         return
     TEST_APP_DATA_ROOT = tempfile.mkdtemp(prefix="sorigul-test-appdata-")
@@ -92,3 +93,52 @@ def pytest_collection_finish(session):
 def isolated_app_data_root():
     assert TEST_APP_DATA_ROOT is not None, "app-data isolation was not established"
     return TEST_APP_DATA_ROOT
+
+
+# --------------------------------------------------------------------------
+# Transcription integrity (P0 2026-12-12).
+#
+# Production completion requires a real, decodable source: the integrity
+# checker measures the MP3 and analyses untranscribed gaps with ffmpeg, and
+# a fake byte "MP3" is correctly never DONE. Tests that are not about
+# integrity keep using such fakes, so they get a stand-in checker that
+# reports VALID. Tests that verify integrity opt into the real production
+# checker with ``@pytest.mark.real_integrity``.
+
+
+class _TrustingIntegrityValidator:
+    def evaluate(self, source_path, segments, *, engine_decoded_seconds=None):
+        from src.services.transcription_integrity import IntegrityReport, IntegrityStatus
+
+        return IntegrityReport(IntegrityStatus.VALID, diagnostics={"test_stand_in": True})
+
+
+class _TrustingIntegrityChecker:
+    validator = _TrustingIntegrityValidator()
+
+    def check(self, source_path):
+        return self.validator.evaluate(source_path, ())
+
+    def record(self, source_path, report, payload=None):
+        return None
+
+
+def _register_integrity_marker(config):
+    config.addinivalue_line(
+        "markers",
+        "real_integrity: use the production transcription-integrity checker",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _integrity_checker_seam(request):
+    from src.services import transcription_integrity
+
+    if request.node.get_closest_marker("real_integrity") is not None:
+        previous = transcription_integrity.set_default_bundle_checker(None)
+    else:
+        previous = transcription_integrity.set_default_bundle_checker(_TrustingIntegrityChecker())
+    try:
+        yield
+    finally:
+        transcription_integrity.set_default_bundle_checker(previous)

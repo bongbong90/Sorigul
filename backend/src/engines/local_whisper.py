@@ -37,6 +37,11 @@ LOCAL_RUNTIME_REAP_TIMEOUT_SECONDS = 10
 LOCAL_RUNTIME_STDERR_LIMIT_BYTES = 16 * 1024
 LOCAL_RUNTIME_STDOUT_LIMIT_BYTES = 1024 * 1024
 LOCAL_RUNTIME_PROCESS_CLEANUP_FAILED = "LOCAL_RUNTIME_PROCESS_CLEANUP_FAILED"
+# The worker decoded less audio than the file declares (P0 2026-12-12).
+AUDIO_DECODE_INCOMPLETE = "AUDIO_DECODE_INCOMPLETE"
+AUDIO_DECODE_INCOMPLETE_MESSAGE = (
+    "원본 오디오를 끝까지 읽지 못해 전사를 완료 처리하지 않았습니다. 다시 전사해 주세요."
+)
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
@@ -60,6 +65,18 @@ def _engine_error(code: str, message: str, detail: str, *, fatal: bool = True) -
         technical_detail=detail,
         fatal=fatal,
     )
+
+
+def _decode_incomplete_message(error: dict) -> str:
+    decoded, declared = error.get("decoded_seconds"), error.get("header_seconds")
+    if type(decoded) in (int, float) and type(declared) in (int, float):
+        from src.services.transcription_integrity import format_duration
+
+        return (
+            f"{AUDIO_DECODE_INCOMPLETE_MESSAGE}"
+            f" (원본 길이 {format_duration(declared)} · 읽은 길이 {format_duration(decoded)})"
+        )
+    return AUDIO_DECODE_INCOMPLETE_MESSAGE
 
 
 def _sha256(path: Path) -> str:
@@ -462,6 +479,13 @@ class LocalWhisperEngine:
                 if not response["ok"]:
                     error = response.get("error")
                     detail = error.get("message", "") if isinstance(error, dict) else ""
+                    if isinstance(error, dict) and error.get("code") == AUDIO_DECODE_INCOMPLETE:
+                        raise _engine_error(
+                            AUDIO_DECODE_INCOMPLETE,
+                            _decode_incomplete_message(error),
+                            detail[:LOCAL_RUNTIME_STDERR_LIMIT_BYTES],
+                            fatal=False,
+                        )
                     raise _engine_error(
                         "LOCAL_RUNTIME_ERROR",
                         "Local Whisper 실행에 실패했습니다.",
@@ -469,6 +493,12 @@ class LocalWhisperEngine:
                         fatal=False,
                     )
                 result = self._result_from_outputs(response, output_dir, source_path.stem)
+                audio = response.get("audio")
+                decoded = audio.get("decoded_seconds") if isinstance(audio, dict) else None
+                if type(decoded) in (int, float) and decoded >= 0:
+                    # Not written to the bundle; the Core integrity gate
+                    # compares it with the source duration.
+                    result.metadata["decoded_duration_seconds"] = float(decoded)
                 device = response.get("device")
                 if device == "cuda":
                     event_callback("info", "Local", "CUDA 사용")

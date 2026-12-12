@@ -77,6 +77,7 @@ Classification values are exact: `CURRENT CONTRACT`, `SUPERSEDED`, `HISTORICAL E
 | `docs/backend/CORE_BACKEND_FILE_JOB_MIGRATION.md` | SUPERSEDED | Pre-refinement migration snapshot includes earlier filename assumptions. | Core workflow plan and current code/tests. |
 | `docs/backend/DRIVE_RESULTS_DESKTOP_UX_MIGRATION.md` | SUPERSEDED | Records the old four-file Drive bundle and filename-derived classification. | Core workflow plan D11/D15 and this ledger. |
 | `docs/backend/TRANSCRIPTION_ENGINE_MIGRATION.md` | STALE | Requires ffprobe and describes CPU fallback as sufficient without the release CUDA gate. | Core workflow plan D20 and current release status. |
+| `docs/backend/TRANSCRIPTION_INTEGRITY_INCIDENT_AND_FIX.md` | CURRENT CONTRACT | P0 2026-12-12 partial-transcription/false-DONE incident analysis and the shared Local/Colab transcription-integrity completion contract (algorithm, thresholds, gates). | Current Product Contract for product behavior; this record for integrity policy rationale. |
 | `docs/design/APP_SHELL_IMPLEMENTATION.md` | HISTORICAL EVIDENCE ONLY | Implementation/validation record for an earlier phase. | Current design specs and executable UI. |
 | `docs/design/DESIGN_SYSTEM_FOUNDATION.md` | SUPERSEDED | Foundation scope retained obsolete Dashboard assumptions. | Current design tokens, app-shell spec, and UI Freeze V1. |
 | `docs/design/TRANSCRIPTION_MOCK_INTERACTION.md` | HISTORICAL EVIDENCE ONLY | Preserves mock implementation and validation history. | Current screen spec, state matrix, and executable UI. |

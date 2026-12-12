@@ -52,6 +52,7 @@ Legacy ACTIVE user-visible capability와 functional behavior는 기본적으로 
 - 선택 folder의 top-level MP3만 scan한다.
 - 선택 파일을 실행하며, 미선택 시 모든 미완료 파일 실행 전 확인한다.
 - 정상 TXT/JSON/SRT 완료 bundle은 skip하고, 불완전 bundle은 DONE으로 보지 않는다.
+- "정상" bundle은 형식 검증에 더해 원본 MP3 대비 전사 완전성 검증(원본 길이, segment 시간축, 20초 이상 미전사 구간의 음성 활동)을 통과한 결과만 뜻한다. 검증 실패·검증 불가 결과는 DONE이 아니며 skip·Drive 업로드 대상이 아니다. Local/Colab 공통 계약이다 (P0 2026-12-12, [`../backend/TRANSCRIPTION_INTEGRITY_INCIDENT_AND_FIX.md`](../backend/TRANSCRIPTION_INTEGRITY_INCIDENT_AND_FIX.md)).
 - 결과는 MP3와 같은 위치와 stem을 사용한다.
 - 명시적인 re-transcribe를 지원한다.
 - replacement 결과가 완전히 검증되기 전까지 기존 정상 결과를 보존한다.
