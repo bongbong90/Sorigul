@@ -4,6 +4,7 @@ import math
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Optional
 
@@ -26,6 +27,7 @@ from src.engines.colab import (
 from src.engines.local_whisper import (
     LOCAL_RUNTIME_PROCESS_CLEANUP_FAILED,
     LocalWhisperEngine,
+    _packaged_core_source_head,
 )
 from src.engines.official_colab import OfficialColabJobEngine, disabled_error, OfficialColabEngineError
 from src.services.colab_full_file_pipeline import ColabFullFilePipeline
@@ -41,6 +43,7 @@ from src.services.transcription_integrity import (
     default_bundle_checker,
 )
 from src.utils.paths import get_app_data_dir
+from src.utils.core_log import write_core_log
 
 
 logger = logging.getLogger(__name__)
@@ -261,13 +264,9 @@ class TranscriptionRunner:
     def _record_integrity(self, job_id: str, file_id: str, filename: str, report) -> None:
         """Diagnostic facts for the Job/runtime log; never transcript text."""
         diagnostics = report.diagnostics
-        logger.info(
-            "Integrity %s for %s: %s",
-            report.status.value,
-            filename,
-            json.dumps(report.as_dict(), ensure_ascii=False),
-        )
         if report.ok:
+            logger.info("Integrity %s for %s: %s", report.status.value, filename,
+                        json.dumps(report.as_dict(), ensure_ascii=False))
             return
         facts = []
         for key, label in (
@@ -822,6 +821,21 @@ class TranscriptionRunner:
             self._update_counts(job)
 
         self.job_manager.mutate_job(job_id, mutation)
+
+        if error.diagnostic is not None:
+            try:
+                record = dict(error.diagnostic, timestamp=datetime.now(timezone.utc).isoformat(),
+                              job_id=job_id, engine=self.job_manager.get_job(job_id).engine,
+                              code=error.code)
+                try:
+                    head = _packaged_core_source_head()
+                except EngineError:
+                    head = None
+                if head:
+                    record["core_source_head"] = head
+                write_core_log(get_app_data_dir() / "logs", logging.ERROR, json.dumps(record))
+            except Exception:
+                logger.warning("Could not persist transcription failure diagnostic")
 
     @staticmethod
     def _append_terminal_event(job: JobModel):

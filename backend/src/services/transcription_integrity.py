@@ -230,11 +230,32 @@ class IntegrityReport:
         return INCOMPLETE_MESSAGE + (" (" + " · ".join(parts) + ")" if parts else "")
 
     def to_engine_error(self) -> EngineError:
+        # Exception details from probes may contain filenames or metadata.
+        # Keep only the validator's own reason and measurements.
+        reasons = {
+            "source duration unavailable": "source duration unavailable",
+            "voice analysis unavailable": "voice analysis unavailable",
+            "invalid segment interval": "invalid segment interval",
+            "segment end": "segment beyond source duration",
+            "duplicated segment": "duplicated segment",
+            "segment at": "overlapping segment",
+            "engine decoded": "decoded audio shorter than source",
+            "voice-like audio in an untranscribed gap": "voice-like audio in an untranscribed gap",
+        }
+        reason = next((value for prefix, value in reasons.items() if self.detail.startswith(prefix)), self.status.value)
+        diagnostic = {"integrity_status": self.status.value, "integrity_failure_reason": reason}
+        for key in ("source_duration", "engine_decoded_duration", "decoded_duration", "last_segment_end",
+                    "largest_internal_gap", "trailing_gap", "untranscribed_voiced_seconds"):
+            value = self.diagnostics.get(key)
+            if type(value) in (int, float) and math.isfinite(value):
+                diagnostic[key] = value
+        if "source_duration" in diagnostic and "engine_decoded_duration" in diagnostic:
+            diagnostic["duration_difference"] = round(diagnostic["source_duration"] - diagnostic["engine_decoded_duration"], 3)
         return EngineError(
             self.code or "INTEGRITY_VERIFICATION_UNAVAILABLE",
             ErrorCategory.OUTPUT,
             self.user_message(),
-            technical_detail=json.dumps(self.as_dict(), ensure_ascii=False),
+            diagnostic=diagnostic,
             fatal=False,
         )
 

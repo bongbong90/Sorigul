@@ -489,7 +489,10 @@ def two_lectures(tmp_path, recordings):
 
 @needs_ffmpeg
 @pytest.mark.real_integrity
-def test_incomplete_result_fails_and_complete_neighbour_is_done(tmp_path, two_lectures):
+def test_incomplete_result_fails_and_complete_neighbour_is_done(tmp_path, two_lectures, monkeypatch):
+    from src.services import transcription_runner
+
+    monkeypatch.setattr(transcription_runner, "get_app_data_dir", lambda: tmp_path)
     folder, a, b = two_lectures
     engine = ScriptedEngine({
         a.name: result_of(speech_segments(0, 40)),   # stops early, speech continues
@@ -503,6 +506,10 @@ def test_incomplete_result_fails_and_complete_neighbour_is_done(tmp_path, two_le
     assert b.with_suffix(".json").exists()
     assert notified == [b.stem]  # no completion notice for the incomplete file
     assert engine.rejected == [a.name] and engine.committed == [b.name]
+    record = json.loads((tmp_path / "logs/core.log").read_text(encoding="utf-8"))
+    assert record["code"] == "TRANSCRIPTION_INCOMPLETE"
+    assert record["source_duration"] > record["last_segment_end"] == 40
+    assert record["integrity_failure_reason"] == "voice-like audio in an untranscribed gap"
     errors = [e for e in job.events if e.file_id == a.stem and e.level == "error"]
     assert errors and "음성 누락 구간" in errors[-1].message
     assert any(e.category == "Integrity" and e.file_id == a.stem for e in job.events)
@@ -679,6 +686,66 @@ def test_worker_passes_a_complete_decode_with_its_facts():
     audio, facts = worker._load_verified_audio(Path("x.mp3"), run=lambda *a, **k: _completed(pcm, HEADER))
     assert len(audio) == 16000 * 3327 and audio.dtype.name == "float32"
     assert facts == {"decoded_seconds": 3327.0, "header_seconds": 3327.24}
+
+
+@pytest.mark.parametrize("exit_code,stderr,tail", [
+    (0, HEADER + b"[mp3 @ 0] read error", "[redacted]\nread error"),
+    (7, b"title: private lecture text\nAuthorization: Bearer secret\n"
+        b"https://user:password@example.org/?api_key=secret\n" + b"x" * 4000
+        + b"\nC:/Users/private/input.mp3\nHeader missing", "[redacted]\nHeader missing"),
+    (2, b"", ""),
+])
+def test_decode_failure_reaches_core_log(tmp_path, monkeypatch, exit_code, stderr, tail):
+    from src import local_runtime_main as worker
+    from src.engines.local_whisper import LocalWhisperEngine
+    from src.services import transcription_runner
+
+    monkeypatch.setattr(transcription_runner, "get_app_data_dir", lambda: tmp_path)
+    source = tmp_path / "private.mp3"
+    source.write_bytes(b"x")
+    with pytest.raises((worker.AudioDecodeIncomplete, worker.FFmpegDecodeFailed)) as caught:
+        worker._load_verified_audio(source, run=lambda *a, **kw: _completed(b"", stderr, exit_code))
+    response = worker._failure(caught.value)
+
+    def popen(command, stdout, **kwargs):
+        stdout.write(json.dumps(response).encode())
+        return SimpleNamespace(wait=lambda timeout: 1)
+
+    engine = LocalWhisperEngine(runtime_dir=tmp_path, popen=popen)
+    monkeypatch.setattr(engine, "_runtime", lambda: SimpleNamespace(executable=source, source_head="a" * 40))
+    job = run_job(tmp_path, tmp_path, [source.stem], engine)
+    assert job.files[source.stem] == FileStatus.FAILED
+    record = json.loads((tmp_path / "logs/core.log").read_text(encoding="utf-8"))
+    assert record["job_id"] == job.job_id and record["engine"] == job.engine
+    assert record["timestamp"] and record["runtime_source_head"] == "a" * 40
+    assert record["ffmpeg_exit_code"] == exit_code and record["ffmpeg_stderr_tail"] == tail
+    assert record["code"] == ("AUDIO_DECODE_INCOMPLETE" if exit_code == 0 else "FFMPEG_DECODE_FAILED")
+    assert record["decoded_seconds"] == 0
+    if exit_code == 0:
+        assert record["header_seconds"] == record["duration_difference"] == 3327.24
+    for secret in ("secret", "private", "password", "api_key", "Authorization", "lecture text"):
+        assert secret not in json.dumps(record)
+
+
+@pytest.mark.real_integrity
+@pytest.mark.parametrize("broken_log", [False, True])
+def test_integrity_probe_failure_diagnostic(tmp_path, monkeypatch, broken_log):
+    from src.services import transcription_runner
+
+    monkeypatch.setattr(transcription_runner, "get_app_data_dir", lambda: tmp_path)
+    if broken_log:
+        (tmp_path / "logs").write_text("blocked")
+    mp3 = tmp_path / "private.mp3"
+    mp3.write_bytes(b"invalid")
+    engine = ScriptedEngine({mp3.name: result_of([seg(0, 1, "private transcript")])})
+    job = run_job(tmp_path, tmp_path, [mp3.stem], engine)
+    assert job.files[mp3.stem] == FileStatus.FAILED
+    if not broken_log:
+        text = (tmp_path / "logs/core.log").read_text(encoding="utf-8")
+        record = json.loads(text)
+        assert record["code"] == "INTEGRITY_VERIFICATION_UNAVAILABLE"
+        assert record["integrity_failure_reason"] == "source duration unavailable"
+        assert "source_duration" not in record and "private" not in text
 
 
 def test_worker_uses_whispers_exact_decode_command():

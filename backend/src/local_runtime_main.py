@@ -14,8 +14,10 @@ from src.domain.transcription import TranscriptionResult
 from src.engines.local_whisper import (
     AUDIO_DECODE_INCOMPLETE,
     EXPECTED_CUDA,
+    FFMPEG_DECODE_FAILED,
     PROTOCOL_VERSION,
     TORCH_REQUIREMENT,
+    safe_ffmpeg_tail,
 )
 from src.services.output_bundle import OutputBundleWriter
 
@@ -136,6 +138,16 @@ class AudioDecodeIncomplete(RuntimeError):
         )
         self.decoded_seconds = decoded_seconds
         self.header_seconds = header_seconds
+        self.stderr_tail = stderr_tail
+
+
+class FFmpegDecodeFailed(RuntimeError):
+    def __init__(self, exit_code, stderr_tail, decoded_seconds, header_seconds):
+        super().__init__(f"Failed to load audio: {stderr_tail}")
+        self.exit_code = exit_code
+        self.stderr_tail = stderr_tail
+        self.decoded_seconds = decoded_seconds
+        self.header_seconds = header_seconds
 
 
 def _header_duration(stderr: bytes) -> Optional[float]:
@@ -164,12 +176,13 @@ def _load_verified_audio(source_path: Path, run=subprocess.run):
     ]
     completed = run(command, capture_output=True)
     stderr_tail = (completed.stderr or b"")[-DECODE_STDERR_TAIL_BYTES:].decode("utf-8", errors="replace")
-    if completed.returncode != 0:
-        raise RuntimeError(f"Failed to load audio: {stderr_tail}")
+    stderr_tail = safe_ffmpeg_tail(stderr_tail)
     pcm = completed.stdout or b""
     usable = len(pcm) - (len(pcm) % 2)
     decoded_seconds = (usable // 2) / AUDIO_SAMPLE_RATE
     header_seconds = _header_duration(completed.stderr)
+    if completed.returncode != 0:
+        raise FFmpegDecodeFailed(completed.returncode, stderr_tail, decoded_seconds, header_seconds)
     if header_seconds is not None and decoded_seconds < header_seconds - max(
         DECODE_SHORTFALL_MIN_SECONDS, header_seconds * DECODE_SHORTFALL_RATIO
     ):
@@ -258,13 +271,16 @@ def _self_test() -> dict:
 
 def _failure(exc: Exception) -> dict:
     error = {"code": "LOCAL_RUNTIME_ERROR", "message": str(exc)}
-    if isinstance(exc, AudioDecodeIncomplete):
+    if isinstance(exc, (AudioDecodeIncomplete, FFmpegDecodeFailed)):
         error = {
-            "code": AUDIO_DECODE_INCOMPLETE,
+            "code": AUDIO_DECODE_INCOMPLETE if isinstance(exc, AudioDecodeIncomplete) else FFMPEG_DECODE_FAILED,
             "message": str(exc),
+            "ffmpeg_exit_code": 0 if isinstance(exc, AudioDecodeIncomplete) else exc.exit_code,
+            "ffmpeg_stderr_tail": exc.stderr_tail,
             "decoded_seconds": round(exc.decoded_seconds, 3),
-            "header_seconds": round(exc.header_seconds, 3),
         }
+        if exc.header_seconds is not None:
+            error["header_seconds"] = round(exc.header_seconds, 3)
     return {
         "protocol_version": PROTOCOL_VERSION,
         "ok": False,

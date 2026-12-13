@@ -1,6 +1,8 @@
 import hashlib
 import json
+import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -39,6 +41,25 @@ LOCAL_RUNTIME_STDOUT_LIMIT_BYTES = 1024 * 1024
 LOCAL_RUNTIME_PROCESS_CLEANUP_FAILED = "LOCAL_RUNTIME_PROCESS_CLEANUP_FAILED"
 # The worker decoded less audio than the file declares (P0 2026-12-12).
 AUDIO_DECODE_INCOMPLETE = "AUDIO_DECODE_INCOMPLETE"
+FFMPEG_DECODE_FAILED = "FFMPEG_DECODE_FAILED"
+_FFMPEG_MESSAGES = {
+    "read error", "input/output error", "invalid data found when processing input",
+    "invalid frame size", "header missing", "invalid frame header", "conversion failed!",
+    "error while decoding stream", "invalid argument", "end of file",
+}
+
+
+def safe_ffmpeg_tail(tail: str) -> str:
+    """Retain known decoder lines only. Metadata and paths are free-form."""
+    lines = []
+    for line in tail[-2000:].splitlines():
+        message = re.sub(r"^\[[\w.-]+ @ (?:0x)?[\da-fA-F]+\]\s*", "", line.strip())
+        # FFmpeg also prefixes standard errors with a filename or an I/O context.
+        suffix = message.rsplit(": ", 1)[-1]
+        clean = suffix if suffix.lower() in _FFMPEG_MESSAGES else "[redacted]"
+        if clean != "[redacted]" or not lines or lines[-1] != clean:
+            lines.append(clean)
+    return "\n".join(lines)[-512:] if lines else ("[redacted]" if tail else "")
 AUDIO_DECODE_INCOMPLETE_MESSAGE = (
     "원본 오디오를 끝까지 읽지 못해 전사를 완료 처리하지 않았습니다. 다시 전사해 주세요."
 )
@@ -479,13 +500,23 @@ class LocalWhisperEngine:
                 if not response["ok"]:
                     error = response.get("error")
                     detail = error.get("message", "") if isinstance(error, dict) else ""
-                    if isinstance(error, dict) and error.get("code") == AUDIO_DECODE_INCOMPLETE:
-                        raise _engine_error(
-                            AUDIO_DECODE_INCOMPLETE,
-                            _decode_incomplete_message(error),
-                            detail[:LOCAL_RUNTIME_STDERR_LIMIT_BYTES],
-                            fatal=False,
-                        )
+                    if isinstance(error, dict) and error.get("code") in (AUDIO_DECODE_INCOMPLETE, FFMPEG_DECODE_FAILED):
+                        diagnostic = {}
+                        for key in ("decoded_seconds", "header_seconds"):
+                            value = error.get(key)
+                            if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+                                diagnostic[key] = value
+                        if "decoded_seconds" in diagnostic and "header_seconds" in diagnostic:
+                            diagnostic["duration_difference"] = round(diagnostic["header_seconds"] - diagnostic["decoded_seconds"], 3)
+                        if type(error.get("ffmpeg_exit_code")) is int:
+                            diagnostic["ffmpeg_exit_code"] = error["ffmpeg_exit_code"]
+                        if isinstance(error.get("ffmpeg_stderr_tail"), str):
+                            diagnostic["ffmpeg_stderr_tail"] = safe_ffmpeg_tail(error["ffmpeg_stderr_tail"])
+                        if _valid_source_head(getattr(runtime, "source_head", None)):
+                            diagnostic["runtime_source_head"] = runtime.source_head
+                        message = (_decode_incomplete_message(diagnostic) if error["code"] == AUDIO_DECODE_INCOMPLETE
+                                   else "Local Whisper 실행에 실패했습니다.")
+                        raise EngineError(error["code"], ErrorCategory.RUNTIME, message, diagnostic=diagnostic)
                     raise _engine_error(
                         "LOCAL_RUNTIME_ERROR",
                         "Local Whisper 실행에 실패했습니다.",
