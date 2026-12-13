@@ -160,6 +160,7 @@ class EngineError(Exception):
         user_message: str,
         *,
         technical_detail: Optional[str] = None,
+        diagnostic: Optional[dict] = None,
         retryable: bool = False,
         fatal: bool = False,
     ):
@@ -168,6 +169,7 @@ class EngineError(Exception):
         self.category = category
         self.user_message = user_message
         self.technical_detail = technical_detail
+        self.diagnostic = diagnostic
         self.retryable = retryable
         self.fatal = fatal
 

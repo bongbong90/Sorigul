@@ -1,8 +1,10 @@
+import json
 import logging
 import math
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Optional
 
@@ -25,6 +27,7 @@ from src.engines.colab import (
 from src.engines.local_whisper import (
     LOCAL_RUNTIME_PROCESS_CLEANUP_FAILED,
     LocalWhisperEngine,
+    _packaged_core_source_head,
 )
 from src.engines.official_colab import OfficialColabJobEngine, disabled_error, OfficialColabEngineError
 from src.services.colab_full_file_pipeline import ColabFullFilePipeline
@@ -34,10 +37,24 @@ from src.services.job_manager import JobManager
 from src.services.colab_security import PairingRegistry, pairing_registry
 from src.services.output_bundle import OutputBundleWriter
 from src.services.scanner import FileScanner
+from src.services.transcription_integrity import (
+    REJECTED_RESULT_CODES,
+    BundleIntegrityChecker,
+    default_bundle_checker,
+)
 from src.utils.paths import get_app_data_dir
+from src.utils.core_log import write_core_log
 
 
 logger = logging.getLogger(__name__)
+
+
+def _engine_decoded_seconds(result) -> Optional[float]:
+    """Audio length the engine itself decoded, when it reports one."""
+    value = result.metadata.get("decoded_duration_seconds")
+    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+        return float(value)
+    return None
 
 IN_PROGRESS_STATES = frozenset(
     {FileStatus.PREPARING, FileStatus.TRANSCRIBING, FileStatus.SAVING, FileStatus.VERIFYING}
@@ -232,12 +249,41 @@ class TranscriptionRunner:
         output_writer: Optional[OutputBundleWriter] = None,
         file_completed_callback: Optional[Callable[[str, str, str], None]] = None,
         job_finished_callback: Optional[Callable[[JobModel], None]] = None,
+        integrity_checker: Optional[BundleIntegrityChecker] = None,
     ):
         self.job_manager = job_manager
         self.engine_resolver = engine_resolver
         self.output_writer = output_writer or OutputBundleWriter()
         self.file_completed_callback = file_completed_callback
         self.job_finished_callback = job_finished_callback
+        self.integrity_checker = integrity_checker
+
+    def _integrity_checker(self) -> BundleIntegrityChecker:
+        return self.integrity_checker or default_bundle_checker()
+
+    def _record_integrity(self, job_id: str, file_id: str, filename: str, report) -> None:
+        """Diagnostic facts for the Job/runtime log; never transcript text."""
+        diagnostics = report.diagnostics
+        if report.ok:
+            logger.info("Integrity %s for %s: %s", report.status.value, filename,
+                        json.dumps(report.as_dict(), ensure_ascii=False))
+            return
+        facts = []
+        for key, label in (
+            ("source_duration", "원본"),
+            ("decoded_duration", "디코딩"),
+            ("engine_decoded_duration", "엔진 처리"),
+            ("last_segment_end", "마지막 전사"),
+            ("trailing_gap", "종료 공백"),
+            ("largest_internal_gap", "최대 중간 공백"),
+        ):
+            value = diagnostics.get(key)
+            if isinstance(value, (int, float)):
+                facts.append(f"{label} {value:.1f}s")
+        if report.code:
+            facts.append(report.code)
+        self._event(job_id, "warning", "Integrity", "전사 완전성 검증 실패: " + ", ".join(facts),
+                    file_id, filename)
 
     def run(self, job_id: str, token: CancellationToken):
         job = self.job_manager.get_job(job_id)
@@ -371,9 +417,25 @@ class TranscriptionRunner:
                 token.raise_if_requested()
                 self._set_file_state(job_id, file_id, FileStatus.SAVING, item.filename)
 
+                integrity = {}
+
                 def before_verify():
                     token.raise_if_requested()
                     self._set_file_state(job_id, file_id, FileStatus.VERIFYING, item.filename)
+                    # An engine that returned normally has not proven it
+                    # transcribed the whole recording. An incomplete result
+                    # is FAILED here, before staging is validated or any
+                    # existing bundle is replaced (P0 2026-12-12).
+                    report = self._integrity_checker().validator.evaluate(
+                        source_path,
+                        result.segments,
+                        engine_decoded_seconds=_engine_decoded_seconds(result),
+                    )
+                    integrity["report"] = report
+                    self._record_integrity(job_id, file_id, item.filename, report)
+                    if not report.ok:
+                        raise report.to_engine_error()
+                    token.raise_if_requested()
 
                 def before_promotion():
                     # Last point a Stop/Cancel can prevent this commit. Past
@@ -390,6 +452,14 @@ class TranscriptionRunner:
                 # A Stop/Cancel that arrived during/after promotion ends the
                 # Job after this file; it never relabels a committed file.
                 self._set_file_state(job_id, file_id, FileStatus.DONE, item.filename)
+                try:
+                    # Folder scans trust this completion-time verdict for
+                    # exactly the committed bytes instead of decoding again.
+                    self._integrity_checker().record(
+                        source_path, integrity["report"], result.output_payload()
+                    )
+                except Exception:
+                    logger.warning("Could not record integrity verdict for %s", source_path)
                 # Only a committed, verified bundle releases the engine's chunk
                 # cache (official Colab keeps raw GPU responses until now, #290).
                 committed = getattr(engine, "output_committed", None)
@@ -436,6 +506,16 @@ class TranscriptionRunner:
                 break
             except EngineError as exc:
                 self._file_failed(job_id, file_id, item.filename, exc)
+                if exc.code in REJECTED_RESULT_CODES:
+                    # A chunk cache that produced a rejected result is not a
+                    # valid FAILED cache: release it so a Retry transcribes
+                    # again instead of rebuilding the same result.
+                    rejected = getattr(engine, "output_rejected", None)
+                    if callable(rejected):
+                        try:
+                            rejected(source_path)
+                        except Exception:
+                            pass
                 if exc.code in {
                     FFMPEG_PROCESS_CLEANUP_FAILED,
                     LOCAL_RUNTIME_PROCESS_CLEANUP_FAILED,
@@ -741,6 +821,21 @@ class TranscriptionRunner:
             self._update_counts(job)
 
         self.job_manager.mutate_job(job_id, mutation)
+
+        if error.diagnostic is not None:
+            try:
+                record = dict(error.diagnostic, timestamp=datetime.now(timezone.utc).isoformat(),
+                              job_id=job_id, engine=self.job_manager.get_job(job_id).engine,
+                              code=error.code)
+                try:
+                    head = _packaged_core_source_head()
+                except EngineError:
+                    head = None
+                if head:
+                    record["core_source_head"] = head
+                write_core_log(get_app_data_dir() / "logs", logging.ERROR, json.dumps(record))
+            except Exception:
+                logger.warning("Could not persist transcription failure diagnostic")
 
     @staticmethod
     def _append_terminal_event(job: JobModel):

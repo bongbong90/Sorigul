@@ -28,6 +28,11 @@ from src.services.job_manager import JobManager
 from src.services.classification import KNOWN_SUBJECT_STAGE, drive_subject, filename_subject
 from src.services.output_bundle import BundlePaths, OutputBundleValidator
 from src.services.scanner import FileScanner
+from src.services.transcription_integrity import BundleIntegrityChecker, default_bundle_checker
+
+DRIVE_INTEGRITY_BLOCKED_MESSAGE = (
+    "전사 완전성 검증을 통과하지 못한 결과는 Google Drive에 업로드하지 않습니다. 다시 전사해 주세요."
+)
 from src.services.windows_system import resolve_system32_executable
 
 
@@ -779,12 +784,14 @@ class DriveUploadService:
         classifier: Optional[DriveClassifier] = None,
         validator: Optional[OutputBundleValidator] = None,
         event_callback: Optional[Callable[[str, str, str], None]] = None,
+        integrity_checker: Optional[BundleIntegrityChecker] = None,
     ):
         self.jobs = jobs
         self.auth = auth
         self.settings = settings
         self.classifier = classifier or DriveClassifier()
         self.validator = validator or OutputBundleValidator()
+        self.integrity_checker = integrity_checker
         self.event_callback = event_callback
         self._in_flight: set[Tuple[str, str]] = set()
         self._in_flight_lock = threading.Lock()
@@ -865,6 +872,12 @@ class DriveUploadService:
             dummy_mp3 = Path(job.folder) / f"{safe_stem}.mp3"
             bundle = BundlePaths.final_for(dummy_mp3)
             self.validator.validate(bundle)
+            # Upload only what is a complete transcription of its source
+            # (P0 2026-12-12); an incomplete local result never replaces a
+            # Drive copy.
+            report = (self.integrity_checker or default_bundle_checker()).check(dummy_mp3)
+            if not report.ok:
+                raise DriveError("DRIVE_PREFLIGHT_INTEGRITY", DRIVE_INTEGRITY_BLOCKED_MESSAGE)
             paths = [bundle.txt, bundle.json, bundle.srt]
             for path in paths:
                 if not path.exists() or not path.is_file():

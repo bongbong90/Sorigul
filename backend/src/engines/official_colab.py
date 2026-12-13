@@ -7,8 +7,6 @@ Only sanitized error codes and user messages cross into the existing Runner.
 import json
 import logging
 import math
-from logging.handlers import RotatingFileHandler
-from threading import Lock
 
 from src.domain.transcription import (
     CancelRequested, EngineError, ErrorCategory, StopRequested, TranscriptionResult,
@@ -17,8 +15,7 @@ from src.services.colab_full_file_pipeline import ColabFullFilePipeline, Pipelin
 from src.services.colab_jupyter_files import TransferFailure
 from src.services.colab_result_normalizer import CORRECTION_KINDS, QUALITY_KINDS
 from src.utils.paths import get_app_data_dir
-
-_log_lock = Lock()
+from src.utils.core_log import write_core_log
 
 
 def _record_failure(report, error, event_callback):
@@ -52,18 +49,7 @@ def _record_failure(report, error, event_callback):
 
 
 def _write_core_log(level, message):
-    try:
-        with _log_lock:
-            directory = get_app_data_dir() / "logs"
-            directory.mkdir(parents=True, exist_ok=True)
-            handler = RotatingFileHandler(directory / "core.log", maxBytes=1024 * 1024,
-                                          backupCount=3, encoding="utf-8")
-            try:
-                handler.emit(logging.LogRecord("core", level, "", 0, message, (), None))
-            finally:
-                handler.close()
-    except OSError:
-        pass  # The Job event still carries the same evidence.
+    write_core_log(get_app_data_dir() / "logs", level, message)
 
 
 # Pipeline diagnostics allowed through as Job events (#290): numbers and fixed
@@ -159,6 +145,12 @@ class OfficialColabJobEngine:
             return callable(release) and release(source_path) is True
         except Exception:
             return False
+
+    def output_rejected(self, source_path):
+        """The completed run's merged result failed transcription-integrity
+        verification. Chunks that built it are not a valid recovery cache:
+        drop them so a Retry transcribes the file again (P0 2026-12-12)."""
+        return self.output_committed(source_path)
 
     @staticmethod
     def _normalize(error, report):

@@ -3,15 +3,32 @@
 import argparse
 import contextlib
 import json
+import math
+import re
+import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from src.domain.transcription import TranscriptionResult
-from src.engines.local_whisper import EXPECTED_CUDA, PROTOCOL_VERSION, TORCH_REQUIREMENT
+from src.engines.local_whisper import (
+    AUDIO_DECODE_INCOMPLETE,
+    EXPECTED_CUDA,
+    FFMPEG_DECODE_FAILED,
+    PROTOCOL_VERSION,
+    TORCH_REQUIREMENT,
+    safe_ffmpeg_tail,
+)
 from src.services.output_bundle import OutputBundleWriter
 
 
+AUDIO_SAMPLE_RATE = 16000  # whisper.audio.SAMPLE_RATE
+# ffmpeg's declared input duration is a header estimate; allow encoder
+# padding and estimation error, never a lost part of the lecture.
+DECODE_SHORTFALL_MIN_SECONDS = 5.0
+DECODE_SHORTFALL_RATIO = 0.02
+DECODE_STDERR_TAIL_BYTES = 2000
+_DURATION_PATTERN = re.compile(rb"Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)")
 FP16_MIN_VRAM_BYTES = 6 * 1024**3
 FP16_RETRYABLE_MARKERS = (
     "cuda",
@@ -111,6 +128,73 @@ def _is_fp16_retryable_error(exc: Exception) -> bool:
     return any(marker in lowered for marker in FP16_RETRYABLE_MARKERS)
 
 
+class AudioDecodeIncomplete(RuntimeError):
+    """ffmpeg exited 0 but delivered less audio than the file declares."""
+
+    def __init__(self, decoded_seconds: float, header_seconds: float, stderr_tail: str):
+        super().__init__(
+            f"decoded {decoded_seconds:.3f}s of {header_seconds:.3f}s declared;"
+            f" ffmpeg stderr tail: {stderr_tail}"
+        )
+        self.decoded_seconds = decoded_seconds
+        self.header_seconds = header_seconds
+        self.stderr_tail = stderr_tail
+
+
+class FFmpegDecodeFailed(RuntimeError):
+    def __init__(self, exit_code, stderr_tail, decoded_seconds, header_seconds):
+        super().__init__(f"Failed to load audio: {stderr_tail}")
+        self.exit_code = exit_code
+        self.stderr_tail = stderr_tail
+        self.decoded_seconds = decoded_seconds
+        self.header_seconds = header_seconds
+
+
+def _header_duration(stderr: bytes) -> Optional[float]:
+    match = _DURATION_PATTERN.search(stderr or b"")
+    if match is None:
+        return None
+    hours, minutes, seconds = match.groups()
+    value = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _load_verified_audio(source_path: Path, run=subprocess.run):
+    """Decode exactly like ``whisper.audio.load_audio`` (same ffmpeg command,
+    same PCM conversion), but verify the decoded length.
+
+    OpenAI Whisper only checks ffmpeg's exit code. ffmpeg ends a demux/read
+    error like EOF and still exits 0, so a short PCM was transcribed as if it
+    were the whole lecture (P0 2026-12-12: 427 s of 3327 s and 2075 s of
+    3523 s, both later re-transcribed in full from the same bytes).
+    """
+    import numpy as np
+
+    command = [
+        "ffmpeg", "-nostdin", "-threads", "0", "-i", str(source_path),
+        "-f", "s16le", "-ac", "1", "-acodec", "pcm_s16le", "-ar", str(AUDIO_SAMPLE_RATE), "-",
+    ]
+    completed = run(command, capture_output=True)
+    stderr_tail = (completed.stderr or b"")[-DECODE_STDERR_TAIL_BYTES:].decode("utf-8", errors="replace")
+    stderr_tail = safe_ffmpeg_tail(stderr_tail)
+    pcm = completed.stdout or b""
+    usable = len(pcm) - (len(pcm) % 2)
+    decoded_seconds = (usable // 2) / AUDIO_SAMPLE_RATE
+    header_seconds = _header_duration(completed.stderr)
+    if completed.returncode != 0:
+        raise FFmpegDecodeFailed(completed.returncode, stderr_tail, decoded_seconds, header_seconds)
+    if header_seconds is not None and decoded_seconds < header_seconds - max(
+        DECODE_SHORTFALL_MIN_SECONDS, header_seconds * DECODE_SHORTFALL_RATIO
+    ):
+        raise AudioDecodeIncomplete(decoded_seconds, header_seconds, stderr_tail)
+    audio = np.frombuffer(pcm[:usable], np.int16).flatten().astype(np.float32) / 32768.0
+    facts = {
+        "decoded_seconds": round(decoded_seconds, 3),
+        "header_seconds": None if header_seconds is None else round(header_seconds, 3),
+    }
+    return audio, facts
+
+
 def _transcribe(request: dict) -> dict:
     import torch
     import whisper
@@ -121,6 +205,10 @@ def _transcribe(request: dict) -> dict:
         raise ValueError("input file does not exist")
     if not output_dir.is_dir():
         raise ValueError("output directory does not exist")
+
+    # Decode and verify before any model is loaded: a short decode fails
+    # fast and is never transcribed as a whole recording.
+    audio, audio_facts = _load_verified_audio(source_path)
 
     device = "cpu"
     model = None
@@ -135,13 +223,15 @@ def _transcribe(request: dict) -> dict:
 
     options = dict(request["options"])
     options["fp16"] = _detect_fp16(torch, device)
+    # Same inference options as before; only the already verified waveform
+    # is passed instead of the path (Whisper would decode the path itself).
     try:
-        payload = model.transcribe(str(source_path), **options)
+        payload = model.transcribe(audio, **options)
     except Exception as exc:  # noqa: BLE001 - prescribed fp16 fallback
         if options["fp16"] and _is_fp16_retryable_error(exc):
             print("fp16 fallback", file=sys.stderr, flush=True)
             options["fp16"] = False
-            payload = model.transcribe(str(source_path), **options)
+            payload = model.transcribe(audio, **options)
         else:
             raise
 
@@ -153,6 +243,7 @@ def _transcribe(request: dict) -> dict:
         "status": "DONE",
         "device": device,
         "outputs": {key: str(value) for key, value in paths.as_dict().items()},
+        "audio": audio_facts,
         "error": None,
     }
 
@@ -179,11 +270,22 @@ def _self_test() -> dict:
 
 
 def _failure(exc: Exception) -> dict:
+    error = {"code": "LOCAL_RUNTIME_ERROR", "message": str(exc)}
+    if isinstance(exc, (AudioDecodeIncomplete, FFmpegDecodeFailed)):
+        error = {
+            "code": AUDIO_DECODE_INCOMPLETE if isinstance(exc, AudioDecodeIncomplete) else FFMPEG_DECODE_FAILED,
+            "message": str(exc),
+            "ffmpeg_exit_code": 0 if isinstance(exc, AudioDecodeIncomplete) else exc.exit_code,
+            "ffmpeg_stderr_tail": exc.stderr_tail,
+            "decoded_seconds": round(exc.decoded_seconds, 3),
+        }
+        if exc.header_seconds is not None:
+            error["header_seconds"] = round(exc.header_seconds, 3)
     return {
         "protocol_version": PROTOCOL_VERSION,
         "ok": False,
         "status": "FAILED",
-        "error": {"code": "LOCAL_RUNTIME_ERROR", "message": str(exc)},
+        "error": error,
     }
 
 
