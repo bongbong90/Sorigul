@@ -607,14 +607,14 @@ class IntegrityCache:
             report = IntegrityReport.from_dict(entry["report"])
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
-        if report.status == IntegrityStatus.UNVERIFIABLE:
+        if report.status == IntegrityStatus.UNVERIFIABLE and report.code != "SOURCE_CHANGED":
             return None
         with self._lock:
             self._memory[key] = entry
         return report
 
     def put(self, source_path: Path, fingerprint: dict, report: IntegrityReport) -> None:
-        if report.status == IntegrityStatus.UNVERIFIABLE:
+        if report.status == IntegrityStatus.UNVERIFIABLE and report.code != "SOURCE_CHANGED":
             return  # transient by nature: always re-evaluate
         key = self._key(source_path)
         entry = {
@@ -670,6 +670,14 @@ class BundleIntegrityChecker:
         if fingerprint is not None and bundle_fingerprint(source_path) == fingerprint:
             self.cache.put(source_path, fingerprint, report)
         return report
+
+    def reject_changed_source(self, source_path: Path) -> None:
+        """Prevent reusing an old bundle after a verified source replacement."""
+        fingerprint = bundle_fingerprint(source_path)
+        if fingerprint is not None:
+            report = IntegrityReport(IntegrityStatus.UNVERIFIABLE, "SOURCE_CHANGED",
+                                     detail="source changed after input preparation")
+            self.cache.put(source_path, fingerprint, report)
 
     def record(self, source_path: Path, report: IntegrityReport, payload: Optional[dict] = None) -> None:
         """Store the completion-time verdict for the bundle just committed.

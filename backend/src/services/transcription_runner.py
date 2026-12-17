@@ -434,13 +434,20 @@ class TranscriptionRunner:
                     integrity["report"] = report
                     self._record_integrity(job_id, file_id, item.filename, report)
                     if not report.ok:
+                        verify_local_source()
                         raise report.to_engine_error()
                     token.raise_if_requested()
 
+                def verify_local_source():
+                    identity = result.metadata.get("local_source_identity")
+                    if identity is not None:
+                        from src.engines.local_input import INPUT_TIMEOUT, verify
+                        verify(source_path, identity, token, time.monotonic() + INPUT_TIMEOUT)
+                        token.raise_if_requested()
+
                 def before_promotion():
-                    # Last point a Stop/Cancel can prevent this commit. Past
-                    # this, promotion runs to completion (or rollback).
                     token.raise_if_requested()
+                    verify_local_source()
 
                 self.output_writer.commit(
                     source_path,
@@ -505,6 +512,8 @@ class TranscriptionRunner:
                 self._acknowledge_cancel(job_id, file_id, item.filename)
                 break
             except EngineError as exc:
+                if exc.code == "SOURCE_CHANGED":
+                    self._integrity_checker().reject_changed_source(source_path)
                 self._file_failed(job_id, file_id, item.filename, exc)
                 if exc.code in REJECTED_RESULT_CODES:
                     # A chunk cache that produced a rejected result is not a

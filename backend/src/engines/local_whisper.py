@@ -9,9 +9,12 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Optional
 
+from src.engines import local_input
+from src.utils.ffmpeg_runtime import resolve_ffmpeg_path
 from src.domain.transcription import (
     CancellationToken,
     EngineError,
@@ -25,7 +28,7 @@ from src.services.windows_system import resolve_system32_executable
 from src.utils.paths import get_app_data_dir
 
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 RUNTIME_VERSION = 1
 RUNTIME_TYPE = "sorigul-local-whisper"
 TORCH_REQUIREMENT = "torch==2.13.0+cu130"
@@ -43,6 +46,7 @@ LOCAL_RUNTIME_PROCESS_CLEANUP_FAILED = "LOCAL_RUNTIME_PROCESS_CLEANUP_FAILED"
 AUDIO_DECODE_INCOMPLETE = "AUDIO_DECODE_INCOMPLETE"
 FFMPEG_DECODE_FAILED = "FFMPEG_DECODE_FAILED"
 _FFMPEG_MESSAGES = {
+    "permission denied", "error reading input", "no such file or directory",
     "read error", "input/output error", "invalid data found when processing input",
     "invalid frame size", "header missing", "invalid frame header", "conversion failed!",
     "error while decoding stream", "invalid argument", "end of file",
@@ -88,8 +92,44 @@ def _engine_error(code: str, message: str, detail: str, *, fatal: bool = True) -
     )
 
 
+def _audio_diagnostics(audio):
+    facts = {}
+    for key in ("decoded_seconds", "header_seconds", "expected_seconds", "sample_count",
+                "decode_elapsed", "duration_delta", "tolerance", "pcm_bytes", "ffmpeg_exit_code"):
+        value = audio.get(key)
+        if type(value) in (int, float) and math.isfinite(value):
+            if value >= 0 or key in {"duration_delta", "ffmpeg_exit_code"}:
+                facts[key] = value
+    version = audio.get("ffmpeg_version")
+    if isinstance(version, str) and re.fullmatch(r"[A-Za-z0-9._+-]{1,100}", version):
+        facts["ffmpeg_version"] = version
+    return facts
+
+
+_INPUT_STAGES = {"DURATION_PROBE", "FFMPEG_OPEN", "FFMPEG_READ", "FFMPEG_DECODE"}
+_DURATION_FAILURES = {"READ_ERROR", "FORMAT_INVALID", "INVALID_DURATION", "UNCLASSIFIED"}
+
+
+def _input_failure_facts(error: dict) -> dict:
+    """Worker-reported failure stage and OS codes: enums and small ints only."""
+    facts = {}
+    for key, allowed in (("stage", _INPUT_STAGES), ("duration_failure", _DURATION_FAILURES),
+                         ("access_class", local_input.ACCESS_CLASSES),
+                         ("probe_result", local_input.PROBE_RESULTS)):
+        if error.get(key) in allowed:
+            facts[key] = error[key]
+    for key in ("os_errno", "os_winerror", "probe_code"):
+        value = error.get(key)
+        if type(value) is int and 0 <= value < 2**32:
+            facts[key] = value
+    if type(error.get("transient_read")) is bool:
+        facts["transient_read"] = error["transient_read"]
+    return facts
+
+
 def _decode_incomplete_message(error: dict) -> str:
-    decoded, declared = error.get("decoded_seconds"), error.get("header_seconds")
+    decoded = error.get("decoded_seconds")
+    declared = error.get("expected_seconds", error.get("header_seconds"))
     if type(decoded) in (int, float) and type(declared) in (int, float):
         from src.services.transcription_integrity import format_duration
 
@@ -106,6 +146,11 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+@lru_cache(maxsize=4)
+def _ffmpeg_hash(path, signature):
+    return _sha256(path)
 
 
 def _valid_source_head(value: object) -> bool:
@@ -415,6 +460,65 @@ class LocalWhisperEngine:
         progress_callback(None)
         event_callback("info", "Local", "Local runtime 시작")
 
+        candidate = (Path(sys.executable).parent / "ffmpeg.exe" if getattr(sys, "frozen", False)
+                     else resolve_ffmpeg_path())
+        if not candidate or not Path(candidate).is_file() or not os.access(candidate, os.X_OK):
+            raise local_input.failure("FFMPEG_PATH_INVALID")
+        ffmpeg = Path(candidate).resolve()
+        end = time.monotonic() + local_input.INPUT_TIMEOUT
+        try:
+            ffmpeg_stat = local_input.signature(ffmpeg.stat())
+            ffmpeg_hash = _ffmpeg_hash(ffmpeg, ffmpeg_stat)
+        except OSError as exc:
+            raise local_input.failure("FFMPEG_PATH_INVALID") from exc
+        core_head = self._core_source_head or _packaged_core_source_head()
+        if source_path.resolve().is_relative_to((get_app_data_dir() / "local-input").resolve()):
+            raise local_input.failure("STAGING_PATH_INVALID")
+        identity = None
+        for index in range(3):
+            if index:
+                local_input.wait(local_input.BACKOFF[index - 1], token, end)
+            event_callback("info", "Local", f"오디오 입력 확인 중 ({index+1}/3)")
+            preparing = True
+            try:
+                prepared_at = time.monotonic()
+                with local_input.attempt(event_callback) as staged:
+                    try:
+                        identity = local_input.prepare(source_path, staged, identity, token, end)
+                    except OSError as exc:
+                        raise local_input.access_error(exc) from exc
+                    diagnostic = {"attempt": index + 1, "staging": staged.parent.name,
+                                  "size": identity[0][2], "mtime_ns": identity[0][3], "sha256": identity[1],
+                                  "stable": True, "copy_verified": True,
+                                  "prepare_elapsed": round(time.monotonic() - prepared_at, 3),
+                                  "ffmpeg_sha256": ffmpeg_hash, "runtime_version": RUNTIME_VERSION,
+                                  "protocol_version": PROTOCOL_VERSION, "core_source_head": core_head,
+                                  "ffmpeg": ffmpeg.name, "runtime_source_head": getattr(runtime, "source_head", None)}
+                    event_callback("info", "LocalInput", json.dumps(diagnostic))
+                    if local_input.signature(ffmpeg.stat()) != ffmpeg_stat:
+                        raise local_input.failure("FFMPEG_IDENTITY_CHANGED")
+                    preparing = False
+                    result = self._worker(staged, ffmpeg, runtime, token, event_callback, end, index + 1)
+                result.metadata["local_source_identity"] = identity
+                event_callback("info", "LocalInput", json.dumps({
+                    "attempt": index + 1, "input_status": "RECOVERED" if index else "SUCCESS",
+                }))
+                return result
+            except (EngineError, OSError) as exc:
+                error = exc if isinstance(exc, EngineError) else local_input.access_error(exc)
+                retry = error.retryable and (preparing or isinstance(exc, EngineError))
+                facts = dict(error.diagnostic or {}, attempt=index+1, code=error.code,
+                             retryable=retry, next_attempt=index+2 if retry and index < 2 else None,
+                             input_status="RETRYING" if retry and index < 2 else
+                             "EXHAUSTED" if retry else "NOT_RETRYABLE")
+                facts.setdefault("stage", "CORE_PREPARE" if preparing else "WORKER")
+                event_callback("warning", "LocalInput", json.dumps(facts))
+                if not retry or index == 2:
+                    if error is exc:
+                        raise
+                    raise error from exc
+
+    def _worker(self, source_path, ffmpeg, runtime, token, event_callback, input_deadline, attempt_number=1):
         with tempfile.TemporaryDirectory(prefix="Sorigul_LocalRuntime_") as temp_root_value:
             temp_root = Path(temp_root_value).resolve()
             output_dir = temp_root / "output"
@@ -424,6 +528,7 @@ class LocalWhisperEngine:
                 "protocol_version": PROTOCOL_VERSION,
                 "action": "transcribe",
                 "input_path": str(source_path),
+                "ffmpeg_path": str(ffmpeg),
                 "output_dir": str(output_dir),
                 "model": self.MODEL_NAME,
                 "options": dict(self.TRANSCRIBE_OPTIONS),
@@ -449,6 +554,24 @@ class LocalWhisperEngine:
                         fatal=False,
                     ) from exc
                 deadline = self._clock() + self._timeout_seconds
+                ready = output_dir / "pcm.ready"
+                announced_pcm = False
+
+                def observe_pcm():
+                    nonlocal announced_pcm
+                    if announced_pcm or not ready.is_file():
+                        return
+                    announced_pcm = True
+                    event_callback("info", "Local", "정상 입력 확보, 전사 시작")
+                    try:
+                        if ready.stat().st_size > 4096:
+                            return
+                        facts = _audio_diagnostics(json.loads(ready.read_text(encoding="utf-8")))
+                    except (OSError, ValueError, AttributeError):
+                        return
+                    facts.update(attempt=attempt_number, stage="PCM_READY", recovered=attempt_number > 1)
+                    event_callback("info", "LocalInput", json.dumps(facts))
+
                 needs_reap = True
                 try:
                     while True:
@@ -462,6 +585,9 @@ class LocalWhisperEngine:
                             needs_reap = False
                             self._reap(process)
                             token.raise_if_requested()
+                        observe_pcm()
+                        if time.monotonic() >= input_deadline and not announced_pcm:
+                            raise local_input.failure("INPUT_TIMEOUT")
                         if self._clock() >= deadline:
                             needs_reap = False
                             self._reap(process)
@@ -476,6 +602,7 @@ class LocalWhisperEngine:
                         self._reap(process)
 
                 token.raise_if_requested()
+                observe_pcm()
                 stdout = _stdout_text(stdout_file)
                 stderr = _stderr_tail(stderr_file)
                 if returncode != 0:
@@ -500,23 +627,31 @@ class LocalWhisperEngine:
                 if not response["ok"]:
                     error = response.get("error")
                     detail = error.get("message", "") if isinstance(error, dict) else ""
-                    if isinstance(error, dict) and error.get("code") in (AUDIO_DECODE_INCOMPLETE, FFMPEG_DECODE_FAILED):
-                        diagnostic = {}
-                        for key in ("decoded_seconds", "header_seconds"):
-                            value = error.get(key)
-                            if type(value) in (int, float) and math.isfinite(value) and value >= 0:
-                                diagnostic[key] = value
+                    if isinstance(error, dict) and error.get("code") in (AUDIO_DECODE_INCOMPLETE, FFMPEG_DECODE_FAILED, "INPUT_DURATION_UNKNOWN", "FFMPEG_TIMEOUT"):
+                        diagnostic = _audio_diagnostics(error)
+                        diagnostic.update(_input_failure_facts(error))
                         if "decoded_seconds" in diagnostic and "header_seconds" in diagnostic:
                             diagnostic["duration_difference"] = round(diagnostic["header_seconds"] - diagnostic["decoded_seconds"], 3)
-                        if type(error.get("ffmpeg_exit_code")) is int:
-                            diagnostic["ffmpeg_exit_code"] = error["ffmpeg_exit_code"]
                         if isinstance(error.get("ffmpeg_stderr_tail"), str):
                             diagnostic["ffmpeg_stderr_tail"] = safe_ffmpeg_tail(error["ffmpeg_stderr_tail"])
                         if _valid_source_head(getattr(runtime, "source_head", None)):
                             diagnostic["runtime_source_head"] = runtime.source_head
                         message = (_decode_incomplete_message(diagnostic) if error["code"] == AUDIO_DECODE_INCOMPLETE
                                    else "Local Whisper 실행에 실패했습니다.")
-                        raise EngineError(error["code"], ErrorCategory.RUNTIME, message, diagnostic=diagnostic)
+                        # A read failure (FFmpeg or Mutagen) is retried only
+                        # when the worker classified it as transient. Short
+                        # PCM with no access classification (the observed
+                        # exit-0 truncation, or a worker without these fields)
+                        # stays retryable; short PCM that the worker tied to an
+                        # access error follows that classification.
+                        transient = error.get("transient_read") is True
+                        if error["code"] == AUDIO_DECODE_INCOMPLETE:
+                            retry = error.get("access_class") is None or transient
+                        else:
+                            retry = error["code"] == "FFMPEG_TIMEOUT" or (
+                                error["code"] in {FFMPEG_DECODE_FAILED, "INPUT_DURATION_UNKNOWN"} and transient)
+                        raise EngineError(error["code"], ErrorCategory.RUNTIME, message, diagnostic=diagnostic,
+                                          retryable=retry and not ready.is_file())
                     raise _engine_error(
                         "LOCAL_RUNTIME_ERROR",
                         "Local Whisper 실행에 실패했습니다.",
@@ -526,10 +661,17 @@ class LocalWhisperEngine:
                 result = self._result_from_outputs(response, output_dir, source_path.stem)
                 audio = response.get("audio")
                 decoded = audio.get("decoded_seconds") if isinstance(audio, dict) else None
-                if type(decoded) in (int, float) and decoded >= 0:
-                    # Not written to the bundle; the Core integrity gate
-                    # compares it with the source duration.
-                    result.metadata["decoded_duration_seconds"] = float(decoded)
+                expected = audio.get("expected_seconds") if isinstance(audio, dict) else None
+                samples = audio.get("sample_count") if isinstance(audio, dict) else None
+                if (type(expected) not in (float, int) or not math.isfinite(expected) or expected <= 0
+                        or type(samples) is not int or samples <= 0 or type(decoded) not in (int, float)
+                        or audio.get("ffmpeg_exit_code", 0) != 0 or audio.get("pcm_bytes", samples * 2) != samples * 2
+                        or not math.isfinite(decoded) or abs(samples / 16000 - decoded) > 0.001
+                        or abs(samples / 16000 - expected) > max(1, expected * 0.005)):
+                    raise local_input.failure("LOCAL_RUNTIME_RESPONSE_INVALID")
+                if not announced_pcm:
+                    event_callback("info", "LocalInput", json.dumps(_audio_diagnostics(audio)))
+                result.metadata["decoded_duration_seconds"] = float(decoded)
                 device = response.get("device")
                 if device == "cuda":
                     event_callback("info", "Local", "CUDA 사용")

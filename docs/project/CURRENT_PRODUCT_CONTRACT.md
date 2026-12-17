@@ -98,6 +98,8 @@ Legacy ACTIVE user-visible capability와 functional behavior는 기본적으로 
 
 ### Local
 
+Local protocol 2는 Core 소유의 매 시도 신규 staging, Mutagen/PCM 독립 검증 및 최대 3회의 입력 복구를 사용한다. 추론 이전 입력 오류만 복구하며 최종 교체 전 원본 identity를 재확인한다. [입력·진단·정리 계약](../backend/TRANSCRIPTION_INTEGRITY_INCIDENT_AND_FIX.md)
+
 - engine: OpenAI Whisper
 - model: `medium`
 - local CUDA preferred

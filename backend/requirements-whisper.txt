@@ -1,2 +1,3 @@
 # Optional Local engine dependency. The backend and fake-engine tests import without it.
 openai-whisper==20250625
+mutagen==1.48.1
