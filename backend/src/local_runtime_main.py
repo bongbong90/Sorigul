@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from src.domain.transcription import TranscriptionResult
-from src.engines.local_input import is_staged_input
+from src.engines.local_input import access_facts, is_staged_input, os_cause
 from src.engines.local_whisper import (
     AUDIO_DECODE_INCOMPLETE,
     EXPECTED_CUDA,
@@ -170,7 +170,12 @@ class DecodeTimeout(RuntimeError):
 
 
 class DurationUnavailable(RuntimeError):
-    pass
+    """Mutagen gave no usable length. access carries the retry decision."""
+
+    def __init__(self, message, reason, access=None):
+        super().__init__(message)
+        self.access = dict(access or {}, duration_failure=reason)
+        self.transient_read = bool(self.access.pop("retryable", False))
 
 
 def independent_seconds(source):
@@ -180,9 +185,17 @@ def independent_seconds(source):
     try:
         duration = float(MP3(source).info.length)
     except (ValueError, OSError, MutagenError) as exc:
-        raise DurationUnavailable("independent duration unavailable") from exc
+        cause = os_cause(exc)
+        if cause is not None:
+            # Reading the file failed: classify the OS error (and probe an
+            # ambiguous denial) the same way Core classifies its copy.
+            raise DurationUnavailable("independent duration unavailable", "READ_ERROR",
+                                      access_facts(cause, source)) from exc
+        # Mutagen parsed the bytes and rejected them: not a read failure.
+        reason = "FORMAT_INVALID" if isinstance(exc, MutagenError) else "UNCLASSIFIED"
+        raise DurationUnavailable("independent duration unavailable", reason) from exc
     if not math.isfinite(duration) or duration <= 0:
-        raise DurationUnavailable("invalid independent duration")
+        raise DurationUnavailable("invalid independent duration", "INVALID_DURATION")
     return duration
 
 
@@ -236,10 +249,22 @@ def _load_verified_audio(source_path, ffmpeg, run=subprocess.run):
         else:
             error = FFmpegDecodeFailed(completed.returncode, tail, decoded, header)
         error.facts = facts
-        error.transient_read = bool(read_error) and any(
-            marker in line.lower() for marker in ("input/output error", "read error", "error reading input",
-                                                  "error during demuxing: permission denied")
-        )
+        lowered = line.lower()
+        stage = ("FFMPEG_OPEN" if "error opening input" in lowered else "FFMPEG_READ") if read_error else "FFMPEG_DECODE"
+        if "permission denied" in lowered:
+            # FFmpeg 7.1 prints strerror(EACCES) for a sharing violation, a
+            # byte-range lock and an ACL denial alike (observed on Windows), at
+            # open or while demuxing. Only a read-only probe can separate them.
+            access = access_facts(None, source_path)
+        elif "no such file or directory" in lowered:
+            access = {"access_class": "NOT_FOUND", "retryable": False}
+        elif read_error and any(marker in lowered for marker in ("input/output error", "read error",
+                                                                 "error reading input")):
+            access = {"access_class": "TRANSIENT", "retryable": True}
+        else:
+            access = {"retryable": False}
+        error.transient_read = bool(access.pop("retryable"))
+        error.access = dict(access, stage=stage)
         raise error
     audio = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
     return audio, facts
@@ -324,7 +349,8 @@ def _self_test() -> dict:
 def _failure(exc: Exception) -> dict:
     error = {"code": "LOCAL_RUNTIME_ERROR", "message": str(exc)}
     if isinstance(exc, DurationUnavailable):
-        error = {"code": "INPUT_DURATION_UNKNOWN", "message": "independent duration unavailable"}
+        error = {"code": "INPUT_DURATION_UNKNOWN", "message": "independent duration unavailable",
+                 **exc.access, "stage": "DURATION_PROBE", "transient_read": exc.transient_read}
     elif isinstance(exc, DecodeTimeout):
         error = {"code": "FFMPEG_TIMEOUT", "message": "input decode timed out"}
     elif isinstance(exc, (AudioDecodeIncomplete, FFmpegDecodeFailed)):
@@ -336,6 +362,7 @@ def _failure(exc: Exception) -> dict:
             "decoded_seconds": round(exc.decoded_seconds, 3),
         }
         error.update(getattr(exc, "facts", {}))
+        error.update(getattr(exc, "access", {}))
         error["transient_read"] = getattr(exc, "transient_read", False)
         if exc.header_seconds is not None:
             error["header_seconds"] = round(exc.header_seconds, 3)

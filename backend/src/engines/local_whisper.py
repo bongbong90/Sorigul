@@ -106,6 +106,27 @@ def _audio_diagnostics(audio):
     return facts
 
 
+_INPUT_STAGES = {"DURATION_PROBE", "FFMPEG_OPEN", "FFMPEG_READ", "FFMPEG_DECODE"}
+_DURATION_FAILURES = {"READ_ERROR", "FORMAT_INVALID", "INVALID_DURATION", "UNCLASSIFIED"}
+
+
+def _input_failure_facts(error: dict) -> dict:
+    """Worker-reported failure stage and OS codes: enums and small ints only."""
+    facts = {}
+    for key, allowed in (("stage", _INPUT_STAGES), ("duration_failure", _DURATION_FAILURES),
+                         ("access_class", local_input.ACCESS_CLASSES),
+                         ("probe_result", local_input.PROBE_RESULTS)):
+        if error.get(key) in allowed:
+            facts[key] = error[key]
+    for key in ("os_errno", "os_winerror", "probe_code"):
+        value = error.get(key)
+        if type(value) is int and 0 <= value < 2**32:
+            facts[key] = value
+    if type(error.get("transient_read")) is bool:
+        facts["transient_read"] = error["transient_read"]
+    return facts
+
+
 def _decode_incomplete_message(error: dict) -> str:
     decoded = error.get("decoded_seconds")
     declared = error.get("expected_seconds", error.get("header_seconds"))
@@ -487,7 +508,10 @@ class LocalWhisperEngine:
                 error = exc if isinstance(exc, EngineError) else local_input.access_error(exc)
                 retry = error.retryable and (preparing or isinstance(exc, EngineError))
                 facts = dict(error.diagnostic or {}, attempt=index+1, code=error.code,
-                             retryable=retry, next_attempt=index+2 if retry and index < 2 else None)
+                             retryable=retry, next_attempt=index+2 if retry and index < 2 else None,
+                             input_status="RETRYING" if retry and index < 2 else
+                             "EXHAUSTED" if retry else "NOT_RETRYABLE")
+                facts.setdefault("stage", "CORE_PREPARE" if preparing else "WORKER")
                 event_callback("warning", "LocalInput", json.dumps(facts))
                 if not retry or index == 2:
                     if error is exc:
@@ -605,6 +629,7 @@ class LocalWhisperEngine:
                     detail = error.get("message", "") if isinstance(error, dict) else ""
                     if isinstance(error, dict) and error.get("code") in (AUDIO_DECODE_INCOMPLETE, FFMPEG_DECODE_FAILED, "INPUT_DURATION_UNKNOWN", "FFMPEG_TIMEOUT"):
                         diagnostic = _audio_diagnostics(error)
+                        diagnostic.update(_input_failure_facts(error))
                         if "decoded_seconds" in diagnostic and "header_seconds" in diagnostic:
                             diagnostic["duration_difference"] = round(diagnostic["header_seconds"] - diagnostic["decoded_seconds"], 3)
                         if isinstance(error.get("ffmpeg_stderr_tail"), str):
@@ -613,8 +638,11 @@ class LocalWhisperEngine:
                             diagnostic["runtime_source_head"] = runtime.source_head
                         message = (_decode_incomplete_message(diagnostic) if error["code"] == AUDIO_DECODE_INCOMPLETE
                                    else "Local Whisper 실행에 실패했습니다.")
+                        # A read failure (FFmpeg or Mutagen) is retried only
+                        # when the worker classified it as transient.
                         retry = error["code"] in {AUDIO_DECODE_INCOMPLETE, "FFMPEG_TIMEOUT"} or (
-                            error["code"] == FFMPEG_DECODE_FAILED and error.get("transient_read") is True)
+                            error["code"] in {FFMPEG_DECODE_FAILED, "INPUT_DURATION_UNKNOWN"}
+                            and error.get("transient_read") is True)
                         raise EngineError(error["code"], ErrorCategory.RUNTIME, message, diagnostic=diagnostic,
                                           retryable=retry and not ready.is_file())
                     raise _engine_error(

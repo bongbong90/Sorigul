@@ -19,9 +19,125 @@ BACKOFF = (5, 15)
 CHUNK = 1024 * 1024
 
 
-def failure(code, retry=False):
+def failure(code, retry=False, facts=None):
     return EngineError(code, ErrorCategory.INPUT, "오디오 입력을 확인하지 못했습니다.",
-                       retryable=retry, diagnostic={"input_error": code})
+                       retryable=retry, diagnostic={"input_error": code, **(facts or {})})
+
+
+# Windows system error codes (winerror.h).
+SHARING_VIOLATION, LOCK_VIOLATION, ACCESS_DENIED, FILE_NOT_FOUND, PATH_NOT_FOUND = 32, 33, 5, 2, 3
+_TRANSIENT_ERRNO = {errno.EAGAIN, errno.EBUSY, errno.EIO}
+ACCESS_CLASSES = {"TRANSIENT", "NOT_FOUND", "DISK_FULL", "ACCESS_DENIED", "ACCESS_AMBIGUOUS", "UNCLASSIFIED"}
+PROBE_RESULTS = {"NOT_RUN", "ACCESSIBLE", "SHARING_VIOLATION", "LOCK_VIOLATION", "TRANSIENT_IO",
+                 "ACCESS_DENIED", "NOT_FOUND", "UNCLASSIFIED"}
+_RETRY_AFTER_PROBE = {"ACCESSIBLE", "SHARING_VIOLATION", "LOCK_VIOLATION", "TRANSIENT_IO"}
+
+
+def os_cause(exc):
+    """The OSError behind exc: itself or an explicitly wrapped cause.
+
+    Mutagen raises MutagenError(os_error) from os_error. Only explicit
+    wrapping (__cause__, first argument) counts; an implicit __context__ may be
+    an unrelated error that was already handled."""
+    for _ in range(4):
+        if isinstance(exc, OSError):
+            return exc
+        if not isinstance(exc, BaseException):
+            return None
+        wrapped = exc.args[0] if exc.args and isinstance(exc.args[0], OSError) else None
+        exc = exc.__cause__ or wrapped
+    return None
+
+
+def classify_os_error(exc):
+    """Class from the reported codes only, never from the message text.
+
+    Python's open()/read() on Windows go through the C runtime, which reports a
+    sharing or lock violation as errno EACCES without a winerror: that case is
+    ACCESS_AMBIGUOUS, not a confirmed permanent denial."""
+    win = getattr(exc, "winerror", None)
+    facts = {key: value for key, value in (("os_errno", exc.errno), ("os_winerror", win))
+             if type(value) is int}
+    if win in (SHARING_VIOLATION, LOCK_VIOLATION) or exc.errno in _TRANSIENT_ERRNO:
+        kind = "TRANSIENT"
+    elif win in (FILE_NOT_FOUND, PATH_NOT_FOUND) or exc.errno in (errno.ENOENT, errno.ENOTDIR):
+        kind = "NOT_FOUND"
+    elif exc.errno == errno.ENOSPC:
+        kind = "DISK_FULL"
+    elif win == ACCESS_DENIED:
+        kind = "ACCESS_DENIED"
+    elif exc.errno in (errno.EACCES, errno.EPERM):
+        kind = "ACCESS_AMBIGUOUS"
+    else:
+        kind = "UNCLASSIFIED"
+    return kind, facts
+
+
+def probe_read(path):
+    """Open path read-only (same sharing as the C runtime) and read one byte.
+
+    Shows only the state at the time of the call. It distinguishes a held
+    handle (32) or byte-range lock (33) from an ACL denial (5) now; it is no
+    evidence of what caused an earlier failure."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        kernel.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                                    ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        # GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL
+        handle = kernel.CreateFileW(str(path), 0x80000000, 3, None, 3, 0x80, None)
+        if handle == wintypes.HANDLE(-1).value:
+            code = ctypes.get_last_error()
+        else:
+            try:
+                buffer, count = ctypes.create_string_buffer(1), wintypes.DWORD()
+                code = 0 if kernel.ReadFile(handle, buffer, 1, ctypes.byref(count), None) else ctypes.get_last_error()
+            finally:
+                kernel.CloseHandle(handle)
+        result = {0: "ACCESSIBLE", SHARING_VIOLATION: "SHARING_VIOLATION", LOCK_VIOLATION: "LOCK_VIOLATION",
+                  ACCESS_DENIED: "ACCESS_DENIED", FILE_NOT_FOUND: "NOT_FOUND",
+                  PATH_NOT_FOUND: "NOT_FOUND"}.get(code, "UNCLASSIFIED")
+        return result, code
+    try:
+        descriptor = os.open(path, os.O_RDONLY)
+        try:
+            os.read(descriptor, 1)
+        finally:
+            os.close(descriptor)
+    except OSError as exc:
+        kind = classify_os_error(exc)[0]
+        return {"TRANSIENT": "TRANSIENT_IO", "NOT_FOUND": "NOT_FOUND", "ACCESS_AMBIGUOUS": "ACCESS_DENIED",
+                "ACCESS_DENIED": "ACCESS_DENIED"}.get(kind, "UNCLASSIFIED"), exc.errno or 0
+    return "ACCESSIBLE", 0
+
+
+def access_facts(exc, path=None, probe=None):
+    """Retry decision and diagnostics for an input read failure.
+
+    exc is an OSError, or None when only a reader's text says "Permission
+    denied" (FFmpeg reports sharing, lock and ACL denials alike). An ambiguous
+    denial is retried only if a read-only probe of path now shows a sharing or
+    lock violation, or no longer reproduces the denial; a probe that shows
+    ACCESS_DENIED, NOT_FOUND or anything unknown keeps it a final failure."""
+    kind, facts = classify_os_error(exc) if exc is not None else ("ACCESS_AMBIGUOUS", {})
+    facts.update(access_class=kind, probe_result="NOT_RUN")
+    retry = kind == "TRANSIENT"
+    if kind == "ACCESS_AMBIGUOUS" and path is not None:
+        try:
+            result, code = (probe or probe_read)(path)
+        except (OSError, ValueError, AttributeError):
+            result, code = "UNCLASSIFIED", None
+        facts["probe_result"] = result
+        if type(code) is int:
+            facts["probe_code"] = code
+        retry = result in _RETRY_AFTER_PROBE
+    facts["retryable"] = retry
+    return facts
 
 
 def check(token, deadline):
@@ -70,8 +186,9 @@ def verify(source, identity, token, deadline):
 
 
 def access_error(exc):
-    transient = getattr(exc, "winerror", None) in {32, 33} or exc.errno in {errno.EAGAIN, errno.EBUSY, errno.EIO}
-    return failure("INPUT_DISK_FULL" if exc.errno == errno.ENOSPC else "INPUT_ACCESS_ERROR", transient)
+    facts = access_facts(exc, exc.filename if isinstance(exc.filename, (str, os.PathLike)) else None)
+    retry = facts.pop("retryable")
+    return failure("INPUT_DISK_FULL" if facts["access_class"] == "DISK_FULL" else "INPUT_ACCESS_ERROR", retry, facts)
 
 
 def prepare(source, dest, known, token, deadline):
