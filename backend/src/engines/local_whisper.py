@@ -639,10 +639,17 @@ class LocalWhisperEngine:
                         message = (_decode_incomplete_message(diagnostic) if error["code"] == AUDIO_DECODE_INCOMPLETE
                                    else "Local Whisper 실행에 실패했습니다.")
                         # A read failure (FFmpeg or Mutagen) is retried only
-                        # when the worker classified it as transient.
-                        retry = error["code"] in {AUDIO_DECODE_INCOMPLETE, "FFMPEG_TIMEOUT"} or (
-                            error["code"] in {FFMPEG_DECODE_FAILED, "INPUT_DURATION_UNKNOWN"}
-                            and error.get("transient_read") is True)
+                        # when the worker classified it as transient. Short
+                        # PCM with no access classification (the observed
+                        # exit-0 truncation, or a worker without these fields)
+                        # stays retryable; short PCM that the worker tied to an
+                        # access error follows that classification.
+                        transient = error.get("transient_read") is True
+                        if error["code"] == AUDIO_DECODE_INCOMPLETE:
+                            retry = error.get("access_class") is None or transient
+                        else:
+                            retry = error["code"] == "FFMPEG_TIMEOUT" or (
+                                error["code"] in {FFMPEG_DECODE_FAILED, "INPUT_DURATION_UNKNOWN"} and transient)
                         raise EngineError(error["code"], ErrorCategory.RUNTIME, message, diagnostic=diagnostic,
                                           retryable=retry and not ready.is_file())
                     raise _engine_error(

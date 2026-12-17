@@ -372,3 +372,147 @@ def test_real_probe_distinguishes_os_states(tmp_path):
         assert local_input.probe_read(target) == ("ACCESS_DENIED", 5)
     assert local_input.probe_read(tmp_path / "missing.mp3") == ("NOT_FOUND", 2)
     assert target.read_bytes().startswith(b"ID3")
+
+
+# P0-C final patch: short PCM (AUDIO_DECODE_INCOMPLETE) must honour the
+# worker's access classification. Worker error creation, JSON protocol and the
+# Core retry decision run together; FFmpeg really exits 0 with short PCM
+# (output capped at 0.3 s) and the demux error line is appended to its stderr.
+DEMUX_DENIED = b"\n[in#0/mp3 @ 000001fb] Error during demuxing: Permission denied\n"
+
+
+@pytest.mark.parametrize("scenario,recovers,probe", [
+    ("plain", True, None),                       # FP-01: the observed symptom
+    pytest.param("share", True, "SHARING_VIOLATION", marks=windows_only),  # FP-02
+    pytest.param("lock", True, "LOCK_VIOLATION", marks=windows_only),      # FP-03
+    ("accessible", True, "ACCESSIBLE"),          # FP-04
+    pytest.param("deny", False, "ACCESS_DENIED", marks=windows_only),      # FP-05, FP-12
+    ("unclassified", False, "UNCLASSIFIED"),     # FP-06
+])
+def test_short_pcm_retry_follows_worker_access_classification(
+    scenario, recovers, probe, executable, runtime_dir, tmp_path, monkeypatch, fast
+):
+    source = audio_file(tmp_path, executable)
+    original = source.read_bytes()
+    model = FakeModel()
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=FakeCuda(False)))
+    monkeypatch.setitem(sys.modules, "whisper", FakeWhisper(model))
+    monkeypatch.setattr(local_whisper, "resolve_ffmpeg_path", lambda: str(executable))
+    if scenario == "unclassified":
+        monkeypatch.setattr(local_input, "probe_read", lambda path: ("UNCLASSIFIED", 1920))
+    requests, events, samples, held = [], [], [], ExitStack()
+    real_decode = worker._load_verified_audio
+
+    def decode(path, ffmpeg):
+        def run(cmd, **kwargs):
+            first = len(requests) == 1
+            if first:
+                cmd = [*cmd[:-1], "-t", "0.3", cmd[-1]]
+            proc = subprocess.run(cmd, **kwargs)
+            samples.append(len(proc.stdout) // 2)
+            if not first or scenario == "plain":
+                return proc
+            assert proc.returncode == 0
+            if scenario in {"share", "lock", "deny"}:
+                held.enter_context(hold(path, scenario))  # real state seen by the probe
+            return SimpleNamespace(returncode=0, stdout=proc.stdout, stderr=proc.stderr + DEMUX_DENIED)
+        return real_decode(path, ffmpeg, run=run)
+
+    monkeypatch.setattr(worker, "_load_verified_audio", decode)
+
+    def spawn(command, stdout, **kwargs):
+        request = worker._validate_request(json.loads(Path(command[2]).read_text("utf-8")))
+        requests.append(Path(request["input_path"]))
+        try:
+            response = worker._transcribe(request)
+        except Exception as exc:  # the worker's protocol boundary (main)
+            response = worker._failure(exc)
+        finally:
+            held.close()
+        stdout.write(json.dumps(response).encode())
+        return SimpleNamespace(wait=lambda timeout: 0 if response["ok"] else 1)
+
+    engine = local_whisper.LocalWhisperEngine(runtime_dir, popen=spawn)
+    try:
+        if recovers:
+            result = engine.transcribe(source, CancellationToken(), lambda *e: events.append(e), lambda v: None)
+            # Inference only on the complete PCM of the second, new staging.
+            assert len(model.calls) == 1 and len(model.calls[0][0]) == samples[-1] > 4800
+            assert result.metadata["decoded_duration_seconds"] > 3.9
+            assert local_events(events)[-1]["input_status"] == "RECOVERED"
+        else:
+            with pytest.raises(EngineError) as caught:
+                engine.transcribe(source, CancellationToken(), lambda *e: events.append(e), lambda v: None)
+            assert caught.value.code == "AUDIO_DECODE_INCOMPLETE" and not caught.value.retryable
+            assert not model.calls
+    finally:
+        held.close()
+
+    assert samples[0] == 4800
+    assert len(requests) == len(set(requests)) == (2 if recovers else 1)
+    assert all(not p.exists() for p in requests)
+    first = local_events(events, "warning")[0]
+    assert first["code"] == "AUDIO_DECODE_INCOMPLETE" and first["attempt"] == 1
+    assert first["ffmpeg_exit_code"] == 0 and first["sample_count"] == 4800
+    assert first["retryable"] is recovers and first["next_attempt"] == (2 if recovers else None)
+    assert first["input_status"] == ("RETRYING" if recovers else "NOT_RETRYABLE")
+    if scenario == "plain":
+        assert first["stage"] == "FFMPEG_DECODE" and "access_class" not in first and "probe_result" not in first
+    else:
+        assert first["stage"] == "FFMPEG_READ" and first["access_class"] == "ACCESS_AMBIGUOUS"
+        assert first["probe_result"] == probe and first["transient_read"] is recovers
+    text = "\n".join(e[2] for e in events)
+    assert str(tmp_path) not in text and source.name not in text
+    assert source.read_bytes() == original
+
+
+# FP-02..FP-07, FP-11 at the Core boundary, including classes the real worker
+# does not produce for short PCM today (fail-closed for anything classified).
+@pytest.mark.parametrize("access,pcm_ready,recovers", [
+    ({}, False, True),
+    ({"access_class": "ACCESS_AMBIGUOUS", "probe_result": "SHARING_VIOLATION", "transient_read": True}, False, True),
+    ({"access_class": "ACCESS_AMBIGUOUS", "probe_result": "LOCK_VIOLATION", "transient_read": True}, False, True),
+    ({"access_class": "ACCESS_AMBIGUOUS", "probe_result": "ACCESSIBLE", "transient_read": True}, False, True),
+    ({"access_class": "TRANSIENT", "transient_read": True}, False, True),
+    ({"access_class": "ACCESS_AMBIGUOUS", "probe_result": "ACCESS_DENIED", "transient_read": False}, False, False),
+    ({"access_class": "ACCESS_AMBIGUOUS", "probe_result": "UNCLASSIFIED", "transient_read": False}, False, False),
+    ({"access_class": "ACCESS_AMBIGUOUS", "probe_result": "NOT_FOUND", "transient_read": False}, False, False),
+    ({"access_class": "NOT_FOUND", "transient_read": False}, False, False),
+    ({"access_class": "ACCESS_DENIED", "transient_read": False}, False, False),
+    ({"access_class": "DISK_FULL", "transient_read": False}, False, False),
+    ({"access_class": "UNCLASSIFIED", "transient_read": False}, False, False),
+    ({"access_class": "unexpected"}, False, False),
+    ({}, True, False),
+    ({"access_class": "ACCESS_AMBIGUOUS", "probe_result": "SHARING_VIOLATION", "transient_read": True}, True, False),
+])
+def test_core_short_pcm_retry_decision(access, pcm_ready, recovers, tmp_path, runtime_dir, fast, monkeypatch):
+    src = tmp_path / "lesson.mp3"
+    src.write_bytes(b"abc")
+    monkeypatch.setattr(local_whisper, "resolve_ffmpeg_path", lambda: sys.executable)
+    requests, inferences, events = [], [], []
+    error = {"code": "AUDIO_DECODE_INCOMPLETE", "message": "short", "ffmpeg_exit_code": 0,
+             "stage": "FFMPEG_READ" if access else "FFMPEG_DECODE", **access}
+
+    def spawn(command, **kwargs):
+        request = json.loads(Path(command[2]).read_text("utf-8"))
+        requests.append(request["input_path"])
+        if len(requests) == 1:
+            if pcm_ready:
+                (Path(request["output_dir"]) / "pcm.ready").write_text("{}")
+            kwargs["stdout"].write(json.dumps(dict(protocol_version=local_whisper.PROTOCOL_VERSION, ok=False,
+                                                   status="FAILED", error=error)).encode())
+            return SimpleNamespace(wait=lambda timeout: 1)
+        inferences.append(request)
+        return success_popen([])(command, **kwargs)
+
+    engine = local_whisper.LocalWhisperEngine(runtime_dir, popen=spawn)
+    if recovers:
+        engine.transcribe(src, CancellationToken(), lambda *e: events.append(e), lambda v: None)
+    else:
+        with pytest.raises(EngineError) as caught:
+            engine.transcribe(src, CancellationToken(), lambda *e: events.append(e), lambda v: None)
+        assert caught.value.code == "AUDIO_DECODE_INCOMPLETE" and not caught.value.retryable
+    assert len(requests) == len(set(requests)) == (2 if recovers else 1)
+    assert len(inferences) == (1 if recovers else 0)
+    first = local_events(events, "warning")[0]
+    assert first["input_status"] == ("RETRYING" if recovers else "NOT_RETRYABLE")
