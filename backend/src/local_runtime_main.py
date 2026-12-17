@@ -4,6 +4,8 @@ import argparse
 import contextlib
 import json
 import math
+import os
+import time
 import re
 import subprocess
 import sys
@@ -11,6 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from src.domain.transcription import TranscriptionResult
+from src.engines.local_input import is_staged_input
 from src.engines.local_whisper import (
     AUDIO_DECODE_INCOMPLETE,
     EXPECTED_CUDA,
@@ -23,10 +26,6 @@ from src.services.output_bundle import OutputBundleWriter
 
 
 AUDIO_SAMPLE_RATE = 16000  # whisper.audio.SAMPLE_RATE
-# ffmpeg's declared input duration is a header estimate; allow encoder
-# padding and estimation error, never a lost part of the lecture.
-DECODE_SHORTFALL_MIN_SECONDS = 5.0
-DECODE_SHORTFALL_RATIO = 0.02
 DECODE_STDERR_TAIL_BYTES = 2000
 _DURATION_PATTERN = re.compile(rb"Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)")
 FP16_MIN_VRAM_BYTES = 6 * 1024**3
@@ -101,6 +100,13 @@ def _validate_request(request: Any) -> dict:
         raise ValueError("unsupported transcription options")
     if type(request.get("input_path")) is not str or type(request.get("output_dir")) is not str:
         raise ValueError("input_path/output_dir must be strings")
+    source = Path(request["input_path"])
+    output = Path(request["output_dir"])
+    exe = Path(request.get("ffmpeg_path") or "")
+    if (not is_staged_input(source) or not output.is_absolute() or not output.is_dir()
+            or exe.name.lower() not in {"ffmpeg", "ffmpeg.exe"}
+            or not exe.is_absolute() or not exe.is_file() or not os.access(exe, os.X_OK)):
+        raise ValueError("invalid staging, output or ffmpeg path")
     return request
 
 
@@ -133,7 +139,7 @@ class AudioDecodeIncomplete(RuntimeError):
 
     def __init__(self, decoded_seconds: float, header_seconds: float, stderr_tail: str):
         super().__init__(
-            f"decoded {decoded_seconds:.3f}s of {header_seconds:.3f}s declared;"
+            f"decoded {decoded_seconds:.3f}s (header={header_seconds});"
             f" ffmpeg stderr tail: {stderr_tail}"
         )
         self.decoded_seconds = decoded_seconds
@@ -159,46 +165,87 @@ def _header_duration(stderr: bytes) -> Optional[float]:
     return value if math.isfinite(value) and value > 0 else None
 
 
-def _load_verified_audio(source_path: Path, run=subprocess.run):
-    """Decode exactly like ``whisper.audio.load_audio`` (same ffmpeg command,
-    same PCM conversion), but verify the decoded length.
+class DecodeTimeout(RuntimeError):
+    pass
 
-    OpenAI Whisper only checks ffmpeg's exit code. ffmpeg ends a demux/read
-    error like EOF and still exits 0, so a short PCM was transcribed as if it
-    were the whole lecture (P0 2026-12-12: 427 s of 3327 s and 2075 s of
-    3523 s, both later re-transcribed in full from the same bytes).
-    """
+
+class DurationUnavailable(RuntimeError):
+    pass
+
+
+def independent_seconds(source):
+    from mutagen import MutagenError
+    from mutagen.mp3 import MP3
+
+    try:
+        duration = float(MP3(source).info.length)
+    except (ValueError, OSError, MutagenError) as exc:
+        raise DurationUnavailable("independent duration unavailable") from exc
+    if not math.isfinite(duration) or duration <= 0:
+        raise DurationUnavailable("invalid independent duration")
+    return duration
+
+
+def _load_verified_audio(source_path, ffmpeg, run=subprocess.run):
     import numpy as np
 
+    expected = independent_seconds(source_path)
     command = [
-        "ffmpeg", "-nostdin", "-threads", "0", "-i", str(source_path),
+        str(ffmpeg), "-nostdin", "-threads", "0", "-i", str(source_path),
         "-f", "s16le", "-ac", "1", "-acodec", "pcm_s16le", "-ar", str(AUDIO_SAMPLE_RATE), "-",
     ]
-    completed = run(command, capture_output=True)
-    stderr_tail = (completed.stderr or b"")[-DECODE_STDERR_TAIL_BYTES:].decode("utf-8", errors="replace")
-    stderr_tail = safe_ffmpeg_tail(stderr_tail)
+    started = time.monotonic()
+    try:
+        completed = run(command, capture_output=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise DecodeTimeout("FFmpeg input decode timed out") from exc
+    stderr = completed.stderr or b""
+    tail = safe_ffmpeg_tail(stderr[-DECODE_STDERR_TAIL_BYTES:].decode("utf-8", errors="replace"))
     pcm = completed.stdout or b""
-    usable = len(pcm) - (len(pcm) % 2)
-    decoded_seconds = (usable // 2) / AUDIO_SAMPLE_RATE
-    header_seconds = _header_duration(completed.stderr)
-    if completed.returncode != 0:
-        raise FFmpegDecodeFailed(completed.returncode, stderr_tail, decoded_seconds, header_seconds)
-    if header_seconds is not None and decoded_seconds < header_seconds - max(
-        DECODE_SHORTFALL_MIN_SECONDS, header_seconds * DECODE_SHORTFALL_RATIO
-    ):
-        raise AudioDecodeIncomplete(decoded_seconds, header_seconds, stderr_tail)
-    audio = np.frombuffer(pcm[:usable], np.int16).flatten().astype(np.float32) / 32768.0
+    samples = len(pcm) // 2
+    decoded = samples / AUDIO_SAMPLE_RATE
+    header = _header_duration(stderr)
     facts = {
-        "decoded_seconds": round(decoded_seconds, 3),
-        "header_seconds": None if header_seconds is None else round(header_seconds, 3),
+        "expected_seconds": expected, "header_seconds": header, "sample_count": samples,
+        "decoded_seconds": round(decoded, 3), "duration_delta": round(decoded - expected, 3),
+        "decode_elapsed": round(time.monotonic() - started, 3), "ffmpeg_exit_code": completed.returncode,
     }
+    version = re.match(rb"ffmpeg version ([A-Za-z0-9._+-]{1,100})(?:\s|$)", stderr)
+    if version:
+        facts["ffmpeg_version"] = version[1].decode("ascii")
+    tolerance = max(1.0, expected * 0.005)
+    facts.update(pcm_bytes=len(pcm), tolerance=tolerance)
+    # FFmpeg can report the demuxing error long before its final progress line.
+    read_error = re.search(
+        rb"(?im)^(?:\[[^\r\n]+?\]\s*)*(?:error during demuxing: |error reading input|"
+        rb"error opening input|read error|input/output error|permission denied\s*$|"
+        rb"no such file or directory\s*$|invalid data found when processing input\s*$)",
+        stderr,
+    )
+    line = ""
+    if read_error:
+        line = stderr[read_error.start():].split(b"\n", 1)[0][:512].decode(errors="replace")
+        reason = safe_ffmpeg_tail(line)
+        if reason != "[redacted]" and reason not in tail.splitlines():
+            tail = safe_ffmpeg_tail(tail + "\n" + reason)
+    broken_pcm = not samples or len(pcm) % 2 != 0 or abs(decoded - expected) > tolerance
+    if completed.returncode or read_error or broken_pcm:
+        open_failure = "no such file or directory" in line.lower() or "error opening input" in line.lower()
+        if not completed.returncode and broken_pcm and not open_failure:
+            error = AudioDecodeIncomplete(decoded, header, tail)
+        else:
+            error = FFmpegDecodeFailed(completed.returncode, tail, decoded, header)
+        error.facts = facts
+        error.transient_read = bool(read_error) and any(
+            marker in line.lower() for marker in ("input/output error", "read error", "error reading input",
+                                                  "error during demuxing: permission denied")
+        )
+        raise error
+    audio = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
     return audio, facts
 
 
 def _transcribe(request: dict) -> dict:
-    import torch
-    import whisper
-
     source_path = Path(request["input_path"])
     output_dir = Path(request["output_dir"])
     if not source_path.is_file():
@@ -208,7 +255,12 @@ def _transcribe(request: dict) -> dict:
 
     # Decode and verify before any model is loaded: a short decode fails
     # fast and is never transcribed as a whole recording.
-    audio, audio_facts = _load_verified_audio(source_path)
+    audio, audio_facts = _load_verified_audio(source_path, request["ffmpeg_path"])
+    phase = output_dir / "pcm.pending"
+    phase.write_text(json.dumps(audio_facts), encoding="utf-8")
+    phase.replace(output_dir / "pcm.ready")
+    import torch
+    import whisper
 
     device = "cpu"
     model = None
@@ -271,7 +323,11 @@ def _self_test() -> dict:
 
 def _failure(exc: Exception) -> dict:
     error = {"code": "LOCAL_RUNTIME_ERROR", "message": str(exc)}
-    if isinstance(exc, (AudioDecodeIncomplete, FFmpegDecodeFailed)):
+    if isinstance(exc, DurationUnavailable):
+        error = {"code": "INPUT_DURATION_UNKNOWN", "message": "independent duration unavailable"}
+    elif isinstance(exc, DecodeTimeout):
+        error = {"code": "FFMPEG_TIMEOUT", "message": "input decode timed out"}
+    elif isinstance(exc, (AudioDecodeIncomplete, FFmpegDecodeFailed)):
         error = {
             "code": AUDIO_DECODE_INCOMPLETE if isinstance(exc, AudioDecodeIncomplete) else FFMPEG_DECODE_FAILED,
             "message": str(exc),
@@ -279,6 +335,8 @@ def _failure(exc: Exception) -> dict:
             "ffmpeg_stderr_tail": exc.stderr_tail,
             "decoded_seconds": round(exc.decoded_seconds, 3),
         }
+        error.update(getattr(exc, "facts", {}))
+        error["transient_read"] = getattr(exc, "transient_read", False)
         if exc.header_seconds is not None:
             error["header_seconds"] = round(exc.header_seconds, 3)
     return {

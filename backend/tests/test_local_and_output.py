@@ -33,6 +33,15 @@ from src.services.job_manager import JobManager
 from src.services.transcription_runner import TranscriptionRunner
 
 
+@pytest.fixture(autouse=True)
+def quick_local_inputs(monkeypatch, tmp_path):
+    ffmpeg = tmp_path / "ffmpeg.exe"
+    ffmpeg.touch()
+    ffmpeg.chmod(0o700)
+    monkeypatch.setattr(local_whisper.local_input, "STABLE_INTERVAL", 0)
+    monkeypatch.setattr(local_whisper, "resolve_ffmpeg_path", lambda: str(ffmpeg))
+
+
 def quiet_event(*_args):
     pass
 
@@ -128,6 +137,7 @@ def success_popen(captured, *, mutate_outputs=None, response_mutator=None, proce
             "ok": True,
             "status": "DONE",
             "device": "cuda",
+            "audio": {"expected_seconds": 1.25, "decoded_seconds": 1.25, "sample_count": 20000},
             "outputs": {key: str(value) for key, value in paths.as_dict().items()},
             "error": None,
         }
@@ -151,7 +161,7 @@ def test_runtime_manifest_missing_invalid_version_and_hash_fail_closed(tmp_path,
 
     manifest_path = runtime_dir / "runtime-manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["protocol_version"] = 2
+    manifest["protocol_version"] = 1
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(EngineError) as version:
         verify_runtime(runtime_dir)
@@ -291,11 +301,13 @@ def test_local_worker_protocol_preserves_fixed_options_and_result(runtime_dir, t
     result = engine.transcribe(source, CancellationToken(), quiet_event, quiet_progress)
 
     assert result.text == "안녕하세요"
+    assert Path(captured[0]["input_path"]) != source
     assert captured == [
         {
-            "protocol_version": 1,
+            "protocol_version": PROTOCOL_VERSION,
             "action": "transcribe",
-            "input_path": str(source),
+            "input_path": captured[0]["input_path"],
+            "ffmpeg_path": str(tmp_path / "ffmpeg.exe"),
             "output_dir": captured[0]["output_dir"],
             "model": "medium",
             "options": LocalWhisperEngine.TRANSCRIBE_OPTIONS,
@@ -331,6 +343,7 @@ def test_worker_failure_and_malformed_response_are_normalized(runtime_dir, tmp_p
 
 
 def test_worker_timeout_reaps_child(runtime_dir, tmp_path):
+    (tmp_path / "lecture.mp3").touch()
     process = FakeProcess(always_timeout=False, on_first_wait=lambda: None)
     clocks = iter((0.0, 2.0))
 
@@ -369,6 +382,7 @@ def test_worker_cleanup_failure_is_explicit_and_fatal(monkeypatch):
 @pytest.mark.parametrize("cancel", [False, True], ids=["stop", "cancel"])
 def test_worker_stop_cancel_reaps_child_before_acknowledgement(runtime_dir, tmp_path, cancel):
     token = CancellationToken()
+    (tmp_path / "lecture.mp3").touch()
     request = token.request_cancel if cancel else token.request_stop
     process = FakeProcess(on_first_wait=request)
 
@@ -426,7 +440,7 @@ class FakeModel:
         return {"text": "안녕하세요", "segments": []}
 
 
-def _synthetic_decode(path):
+def _synthetic_decode(path, ffmpeg):
     """Stands in for the worker's verified ffmpeg decode (tested separately in
     test_transcription_integrity.py); the fake model then receives the path."""
     return str(path), {"decoded_seconds": 1.25, "header_seconds": None}
@@ -457,6 +471,7 @@ def test_runtime_worker_keeps_cuda_cpu_and_fp16_fallbacks(tmp_path, monkeypatch)
     monkeypatch.setitem(sys.modules, "whisper", whisper)
     request = {
         "input_path": str(source),
+        "ffmpeg_path": sys.executable,
         "output_dir": str(output),
         "options": dict(LocalWhisperEngine.TRANSCRIBE_OPTIONS),
     }
@@ -525,6 +540,7 @@ def test_runtime_file_errors_are_not_retried_as_fp16(tmp_path, monkeypatch, fail
         local_runtime_main._transcribe(
             {
                 "input_path": str(source),
+                "ffmpeg_path": sys.executable,
                 "output_dir": str(output),
                 "options": dict(LocalWhisperEngine.TRANSCRIBE_OPTIONS),
             }
@@ -637,7 +653,7 @@ sys.modules["whisper"] = SimpleNamespace(load_model=lambda *args, **kwargs: Mode
 import src.local_runtime_main as worker
 # Synthetic decode, like the synthetic inference above: the model receives the
 # path, and the decoded-length facts are fixed (real decode: integrity tests).
-worker._load_verified_audio = lambda path: (str(path), {"decoded_seconds": 1.25, "header_seconds": None})
+worker._load_verified_audio = lambda path, ffmpeg: (str(path), {"decoded_seconds": 1.25, "expected_seconds": 1.25, "sample_count": 20000, "header_seconds": None})
 from src.local_runtime_main import main
 raise SystemExit(main())
 ''',
@@ -668,7 +684,8 @@ PROTOCOL_SOURCE_PATHS = (
 def test_worker_child_stdout_is_strict_utf8(
     tmp_path, utf8_worker_child, source_name, encoding, mode
 ):
-    source = tmp_path / source_name
+    data_root = tmp_path / source_name
+    source = data_root / ("Sorigul" if os.name == "nt" else ".config/Sorigul") / "local-input" / ("attempt-1-" + "a"*32) / "input.mp3"
     source.parent.mkdir(parents=True, exist_ok=True)
     source.touch()
     output = tmp_path / "결과 폴더"
@@ -677,6 +694,7 @@ def test_worker_child_stdout_is_strict_utf8(
         "protocol_version": PROTOCOL_VERSION,
         "action": "transcribe",
         "input_path": str(source),
+        "ffmpeg_path": str(tmp_path / "ffmpeg.exe"),
         "output_dir": str(output),
         "model": "medium",
         "options": dict(LocalWhisperEngine.TRANSCRIBE_OPTIONS),
@@ -686,6 +704,7 @@ def test_worker_child_stdout_is_strict_utf8(
     command, environment = utf8_worker_child(
         ["--request", str(request_path)], mode=mode, encoding=encoding
     )
+    environment.update(LOCALAPPDATA=str(data_root), HOME=str(data_root))
 
     child = subprocess.run(command, env=environment, capture_output=True, timeout=20)
 
@@ -710,7 +729,7 @@ def test_worker_child_stdout_is_strict_utf8(
     else:
         assert response["error"]["code"] == "LOCAL_RUNTIME_ERROR"
         assert response["error"]["message"] == f"전사 실패: {source} 🧪"
-        assert list(output.iterdir()) == []
+        assert list(output.iterdir()) == [output / "pcm.ready"]
 
 
 @pytest.mark.parametrize("source_name", PROTOCOL_SOURCE_PATHS)

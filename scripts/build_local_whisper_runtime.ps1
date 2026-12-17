@@ -14,7 +14,7 @@ $SelfTestStdoutLimitBytes = 16KB
 $SelfTestStderrTailLimitBytes = 16KB
 $SelfTestFieldLimitChars = 2048
 $RuntimeVersion = 1
-$ProtocolVersion = 1
+$ProtocolVersion = 2
 $ExpectedTorch = "torch==2.13.0+cu130"
 $ExpectedCuda = "13.0"
 

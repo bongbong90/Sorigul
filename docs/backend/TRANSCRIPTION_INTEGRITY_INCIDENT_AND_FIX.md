@@ -2,6 +2,18 @@
 
 P0 — Transcription Integrity / False Completion (2026-12-12)
 
+## Local 입력 복구 계약 (P0-C, 소스 검수 단계)
+
+Core는 Local 파일마다 크기·mtime_ns·파일 ID를 2초 간격으로 확인한다(안정화 최대 30초). 입력 시도마다 앱 전용 local-input 아래 새 UUID 디렉터리에 input.mp3를 독점 생성한다. 복사 스트림, staging 재읽기, 원본 재읽기의 SHA-256과 원본 상태가 일치해야 Worker를 시작한다. 최초로 확정한 identity를 재시도에도 유지한다. 최종 bundle 교체 직전 원본을 다시 해시한다. 기존 Validator, 저장 트랜잭션, Stop/Cancel, Skip 및 Drive 사전 검증은 계속 적용된다.
+
+Local protocol 2는 명시적인 staging 및 FFmpeg 절대 경로를 요구한다. 설치 Core는 번들 sibling을, 개발 환경은 기존 resolver를 사용한다. Worker는 Mutagen MP3 예상 길이와 mono 16 kHz s16le PCM 샘플 수를 비교한다. 차이의 절댓값이 max(1초, 예상 길이 × 0.005)를 초과하거나 명확한 read/demux 오류, 빈 PCM 또는 홀수 바이트이면 추론을 시작할 수 없다. FFmpeg header Duration은 보조 진단이다. 공급처 파일 자체가 짧고 두 측정값이 함께 짧으면 외부 기준 없이 누락을 판별할 수 없다.
+
+Core는 확인된 입력 부족·일시 읽기 오류·공유 충돌·복사 불일치·입력 디코딩 timeout에 한해 최대 3회 시도한다. 추가 시도 전 5초, 15초 대기하며 매번 원본을 다시 확인한다. 디스크 부족·영구 권한·길이 확인 불가·확정 원본 교체는 종료한다. FFmpeg는 시도당 120초, 입력 준비와 복구는 총 600초다. 복사 및 해시는 1 MiB 단위로 취소와 남은 시간을 확인한다. 동기 OS 호출 자체가 막힌 동안에는 이 확인이 지연될 수 있다. Worker가 정상 PCM을 얻으면 임시 pcm.ready를 남기고 기존 Whisper 추론을 수행한다. 이후에는 기존 Worker 시간 제한과 CUDA/CPU/fp16 정책을 적용한다.
+
+기존 Job 이벤트에는 파일별 시도·실패·재시도·복구 결과와 입력 해시, Runtime 및 FFmpeg identity, 독립 길이·헤더·PCM 진단을 기록한다. 오류 문구는 제한된 분류만 보존한다. 최종 오류는 기존 순환 core.log 계약을 따른다. Core가 staging 파일을 소유하며 Windows 커널 잠금으로 활성 시도를 표시한다. 즉시 정리가 실패하면 후속 입력 시도에서 소유권·경로·잠금을 확인한 잔여물만 제한적으로 재정리한다. 이전 protocol 1 Worker는 발견 단계에서 거부한다.
+
+이 절의 내용은 소스 및 테스트 계약이다. 아래 사건 기록은 당시 버전을 설명한다. 설치 쌍의 재빌드·실사용 검증과 학습 사용 승인은 P0-D 이후 별도 검토 대상이다.
+
 ## 1. 장애 증상
 
 실사용 Local Whisper 전사에서 MP3의 앞부분만 전사된 TXT/JSON/SRT가 생성되었고, 해당 파일이 `DONE`으로 판정되었다. 이후 폴더 스캔에서도 정상 결과로 인식되어 자동 Skip 대상이 되었다.

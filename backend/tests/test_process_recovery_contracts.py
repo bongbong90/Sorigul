@@ -305,7 +305,7 @@ def blocking_local_setup(tmp_path, monkeypatch, routes):
             {
                 "runtime_type": "sorigul-local-whisper",
                 "runtime_version": 1,
-                "protocol_version": 1,
+                "protocol_version": 2,
                 "torch_requirement": "torch==2.13.0+cu130",
                 "expected_cuda": "13.0",
                 "worker_sha256": digest,

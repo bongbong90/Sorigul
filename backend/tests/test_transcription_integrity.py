@@ -659,6 +659,16 @@ def test_incomplete_result_is_not_uploaded_to_drive(tmp_path):
 # Local Runtime worker: verified decode (Defect A mitigation)
 
 
+@pytest.fixture(autouse=True)
+def controlled_input_policy(monkeypatch):
+    from src import local_runtime_main as worker
+    from src.engines import local_whisper as core
+    monkeypatch.setattr(worker, "independent_seconds", lambda path: 3327.24)
+    monkeypatch.setattr(core.local_input, "BACKOFF", (0, 0))
+    monkeypatch.setattr(core.local_input, "STABLE_INTERVAL", 0)
+    monkeypatch.setattr(core, "resolve_ffmpeg_path", lambda: sys.executable)
+
+
 def _completed(stdout, stderr, returncode=0):
     return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=returncode)
 
@@ -671,7 +681,7 @@ def test_worker_rejects_a_short_decode_that_exited_zero():
 
     short_pcm = b"\0\0" * (16000 * 427)
     with pytest.raises(worker.AudioDecodeIncomplete) as caught:
-        worker._load_verified_audio(Path("x.mp3"), run=lambda *a, **k: _completed(short_pcm, HEADER + b"[mp3 @ 0] read error\n"))
+        worker._load_verified_audio(Path("x.mp3"), sys.executable, run=lambda *a, **k: _completed(short_pcm, HEADER + b"[mp3 @ 0] read error\n"))
     assert caught.value.decoded_seconds == pytest.approx(427.0)
     assert caught.value.header_seconds == pytest.approx(3327.24)
     failure = worker._failure(caught.value)
@@ -683,9 +693,10 @@ def test_worker_passes_a_complete_decode_with_its_facts():
     from src import local_runtime_main as worker
 
     pcm = b"\x01\x00" * (16000 * 3327)
-    audio, facts = worker._load_verified_audio(Path("x.mp3"), run=lambda *a, **k: _completed(pcm, HEADER))
+    audio, facts = worker._load_verified_audio(Path("x.mp3"), sys.executable, run=lambda *a, **k: _completed(pcm, HEADER))
     assert len(audio) == 16000 * 3327 and audio.dtype.name == "float32"
-    assert facts == {"decoded_seconds": 3327.0, "header_seconds": 3327.24}
+    assert facts["decoded_seconds"] == 3327.0 and facts["header_seconds"] == 3327.24
+    assert facts["expected_seconds"] == 3327.24 and facts["sample_count"] == len(pcm)//2
 
 
 @pytest.mark.parametrize("exit_code,stderr,tail", [
@@ -704,7 +715,7 @@ def test_decode_failure_reaches_core_log(tmp_path, monkeypatch, exit_code, stder
     source = tmp_path / "private.mp3"
     source.write_bytes(b"x")
     with pytest.raises((worker.AudioDecodeIncomplete, worker.FFmpegDecodeFailed)) as caught:
-        worker._load_verified_audio(source, run=lambda *a, **kw: _completed(b"", stderr, exit_code))
+        worker._load_verified_audio(source, sys.executable, run=lambda *a, **kw: _completed(b"", stderr, exit_code))
     response = worker._failure(caught.value)
 
     def popen(command, stdout, **kwargs):
@@ -748,12 +759,13 @@ def test_integrity_probe_failure_diagnostic(tmp_path, monkeypatch, broken_log):
         assert "source_duration" not in record and "private" not in text
 
 
-def test_worker_uses_whispers_exact_decode_command():
+def test_worker_uses_whispers_exact_decode_command(monkeypatch):
     from src import local_runtime_main as worker
 
+    monkeypatch.setattr(worker, "independent_seconds", lambda path: 1.0)
     seen = []
-    worker._load_verified_audio(Path("강의 1.mp3"), run=lambda cmd, **k: seen.append(cmd) or _completed(b"\0\0" * 16000, b""))
-    assert seen == [["ffmpeg", "-nostdin", "-threads", "0", "-i", "강의 1.mp3", "-f", "s16le",
+    worker._load_verified_audio(Path("강의 1.mp3"), sys.executable, run=lambda cmd, **k: seen.append(cmd) or _completed(b"\0\0" * 16000, b""))
+    assert seen == [[sys.executable, "-nostdin", "-threads", "0", "-i", "강의 1.mp3", "-f", "s16le",
                      "-ac", "1", "-acodec", "pcm_s16le", "-ar", "16000", "-"]]
 
 
@@ -855,8 +867,8 @@ def _decode_with(pcm, header=HEADER):
     original = worker._load_verified_audio
     decoded = []
 
-    def decode(path):
-        audio, facts = original(path, run=lambda *a, **k: _completed(pcm, header))
+    def decode(path, ffmpeg):
+        audio, facts = original(path, sys.executable, run=lambda *a, **k: _completed(pcm, header))
         decoded.append(audio)
         return audio, facts
 
@@ -876,12 +888,13 @@ def test_worker_passes_the_same_verified_pcm_to_whisper_including_fp16_fallback(
     model = FakeModel(failure=RuntimeError("float16 operation failed"))
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=FakeCuda(True)))
     monkeypatch.setitem(sys.modules, "whisper", FakeWhisper(model))
-    response = worker._transcribe({"input_path": str(source), "output_dir": str(tmp_path / "out"),
+    response = worker._transcribe({"ffmpeg_path": sys.executable, "input_path": str(source), "output_dir": str(tmp_path / "out"),
                                    "options": dict(LocalWhisperEngine.TRANSCRIBE_OPTIONS)})
     assert len(decoded) == 1  # decoded once
     assert [call[0] is decoded[0] for call in model.calls] == [True, True]  # never a path
     assert [call[1]["fp16"] for call in model.calls] == [True, False]
-    assert response["audio"] == {"decoded_seconds": 3327.0, "header_seconds": 3327.24}
+    assert response["audio"]["decoded_seconds"] == 3327.0 and response["audio"]["header_seconds"] == 3327.24
+    assert response["audio"]["expected_seconds"] == 3327.24
 
 
 def test_worker_short_decode_never_loads_or_runs_whisper(tmp_path, monkeypatch):
@@ -898,7 +911,7 @@ def test_worker_short_decode_never_loads_or_runs_whisper(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=FakeCuda(True)))
     monkeypatch.setitem(sys.modules, "whisper", whisper)
     with pytest.raises(worker.AudioDecodeIncomplete):
-        worker._transcribe({"input_path": str(source), "output_dir": str(tmp_path / "out"), "options": {}})
+        worker._transcribe({"ffmpeg_path": sys.executable, "input_path": str(source), "output_dir": str(tmp_path / "out"), "options": {}})
     assert whisper.loads == [] and model.calls == []
     assert list((tmp_path / "out").iterdir()) == []
 
@@ -906,19 +919,19 @@ def test_worker_short_decode_never_loads_or_runs_whisper(tmp_path, monkeypatch):
 def test_worker_tolerates_mp3_padding_and_header_estimation():
     from src import local_runtime_main as worker
 
-    for decoded in (3327.24 - 4.9, 3327.24 * 0.981 + 0.5, 3327.24 + 1.0):
+    for decoded in (3327.24 - 4.9, 3327.24 * 0.995 + 0.5, 3327.24 + 1.0):
         pcm = b"\0\0" * int(16000 * decoded)
-        worker._load_verified_audio(Path("x.mp3"), run=lambda *a, **k: _completed(pcm, HEADER))
+        worker._load_verified_audio(Path("x.mp3"), sys.executable, run=lambda *a, **k: _completed(pcm, HEADER))
     with pytest.raises(worker.AudioDecodeIncomplete):
         pcm = b"\0\0" * int(16000 * (3327.24 * 0.97))
-        worker._load_verified_audio(Path("x.mp3"), run=lambda *a, **k: _completed(pcm, HEADER))
+        worker._load_verified_audio(Path("x.mp3"), sys.executable, run=lambda *a, **k: _completed(pcm, HEADER))
 
 
 def test_worker_reports_ffmpeg_exit_code_failures_with_stderr():
     from src import local_runtime_main as worker
 
     with pytest.raises(RuntimeError, match="Invalid data found"):
-        worker._load_verified_audio(Path("x.mp3"), run=lambda *a, **k: _completed(b"", b"Invalid data found when processing input", 1))
+        worker._load_verified_audio(Path("x.mp3"), sys.executable, run=lambda *a, **k: _completed(b"", b"Invalid data found when processing input", 1))
 
 
 # --------------------------------------------------------------------------
